@@ -27,9 +27,14 @@ async def process(
     note: NoteInput,
     fetcher: PageFetcher | None = None,
     summarizer: NoteSummarizer | None = None,
+    *,
+    extracted_text: str | None = None,
 ) -> ProcessedNote:
-    text = await extract_text(note, fetcher)
+    text = (
+        await extract_text(note, fetcher) if extracted_text is None else extracted_text
+    )
     if summarizer is None:
         raise ProcessingError("Local summarizer is not configured.")
-    summary, tags = await run_native(partial(summarizer.summarize, text))
+    options = {"article": True} if note.kind == "url" else {}
+    summary, tags = await run_native(partial(summarizer.summarize, text, **options))
     return ProcessedNote(text=text, summary=summary, tags=tags)

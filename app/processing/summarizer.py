@@ -27,18 +27,19 @@ class Summarizer:
         )
 
     def _tokens(self, text: str, intermediate: bool = False, short_note: bool = False):
-        content = "<source>\n" + text.replace("<|", "< |") + "\n</source>\n\n"
+        source = "<source>\n" + text.replace("<|", "< |") + "\n</source>"
+        system = self.prompt["system"] + "\n\n"
         if intermediate:
-            content += self.prompt["map_task"]
+            system += self.prompt["map_task"]
         else:
-            content += (
+            system += (
                 "<tag_options>\n"
                 + "\n".join(f"{tag}: {meaning}" for tag, meaning in self.tags.items())
                 + "\n</tag_options>\n\n"
             )
             rule = self.prompt["note_rule" if short_note else "article_rule"]
-            content += self.prompt["final_task"].format(sentence_rule=rule)
-        return self.chat_tokens(self.prompt["system"], content)
+            system += self.prompt["final_task"].format(sentence_rule=rule)
+        return self.chat_tokens(system, source)
 
     def chat_tokens(self, system: str, content: str) -> list[int]:
         rendered = self.template.render(
@@ -201,7 +202,7 @@ class Summarizer:
             parts.append(pending)
         return parts
 
-    def summarize(self, text: str) -> tuple[str, list[str]]:
+    def summarize(self, text: str, *, article: bool = False) -> tuple[str, list[str]]:
         if not text.strip():
             raise ProcessingError("No source text to summarize.")
         short_note = len(text.split()) < 45
@@ -212,7 +213,8 @@ class Summarizer:
             source_characters=len(text),
             prompt_tokens=prompt_tokens,
         )
-        if prompt_tokens + self.config.max_tokens <= self.config.context_size:
+        fits = prompt_tokens + self.config.max_tokens <= self.config.context_size
+        if fits and not article:
             result = self._generate(text, short_note=short_note)
         else:
             logger.info("source_chunking_started")
@@ -227,7 +229,9 @@ class Summarizer:
             combined = "\n\n".join(
                 f"Section {i + 1}: {s}" for i, s in enumerate(sections)
             )
-            result = self._generate(combined)
+            result = self._generate(
+                combined, short_note=article and short_note and fits
+            )
         logger.info(
             "summarization_completed",
             duration_seconds=round(time.perf_counter() - started, 3),

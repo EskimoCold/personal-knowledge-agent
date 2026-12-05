@@ -7,12 +7,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
+import httpcore
 import httpx
 
 from app.processing.webpage.config import WebpageConfig
 from app.processing.webpage.exceptions import PageError, RetryablePageError
 from app.processing.webpage.extractor import extract_article
 from app.processing.webpage.models import ExtractionResult
+from app.processing.webpage.transport import PublicPageTransport
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,7 @@ class PageFetcher:
     async def open(cls) -> AsyncIterator["PageFetcher"]:
         settings = WebpageConfig.from_env()
         async with httpx.AsyncClient(
+            transport=PublicPageTransport(),
             trust_env=False,
             timeout=settings.timeout_seconds,
             headers={
@@ -37,17 +40,19 @@ class PageFetcher:
 
     async def fetch(self, value: str) -> ExtractionResult:
         try:
-            source = await self._with_retries(self._attempt, value)
-            if source is not None:
-                body, encoding, final_url = source
+            body, encoding, final_url = await self._with_retries(self._attempt, value)
+            if body is not None:
                 try:
                     return await asyncio.to_thread(
-                        extract_article, body, encoding, final_url
+                        extract_article,
+                        body,
+                        encoding,
+                        str(final_url.copy_with(fragment=None)),
                     )
                 except PageError:
                     pass
             self.client.cookies.clear()
-            return await self._with_retries(self._keenable, value)
+            return await self._with_retries(self._keenable, str(final_url))
         finally:
             self.client.cookies.clear()
 
@@ -61,22 +66,22 @@ class PageFetcher:
                     return await request(url)
             except RetryablePageError as exc:
                 message, retry_after = str(exc), exc.retry_after
-            except (TimeoutError, httpx.TimeoutException):
+            except (TimeoutError, httpx.TimeoutException, httpcore.TimeoutException):
                 message = "Webpage request timed out."
-            except httpx.HTTPError:
+            except (httpx.HTTPError, httpcore.NetworkError, httpcore.ProtocolError):
                 raise PageError("Webpage request failed.") from None
             if attempt == self.settings.retries:
                 raise PageError(message) from None
             await asyncio.sleep(self._retry_delay(retry_after, attempt))
         raise PageError("Webpage request failed.")
 
-    async def _attempt(self, value: str) -> tuple[bytes, str | None, str] | None:
+    async def _attempt(self, value: str) -> tuple[bytes | None, str | None, httpx.URL]:
         url = self._validate_url(value)
         for redirects in range(self.settings.max_redirects + 1):
             # Fetching stays stateless across redirects and sequential jobs.
             self.client.cookies.clear()
             async with self.client.stream(
-                "GET", url, follow_redirects=False
+                "GET", url.copy_with(fragment=None), follow_redirects=False
             ) as response:
                 if response.status_code in {301, 302, 303, 307, 308}:
                     if redirects == self.settings.max_redirects:
@@ -91,7 +96,10 @@ class PageFetcher:
                     ):
                         raise PageError("Invalid webpage redirect destination.")
                     try:
-                        url = self._validate_url(str(response.url.join(location)))
+                        if "#" not in location:
+                            _, separator, fragment = str(url).partition("#")
+                            location += separator + fragment
+                        url = self._validate_url(str(url.join(location)))
                     except (ValueError, httpx.InvalidURL):
                         raise PageError(
                             "Invalid webpage redirect destination."
@@ -113,10 +121,10 @@ class PageFetcher:
                     .lower()
                 )
                 if media_type not in {"text/html", "application/xhtml+xml"}:
-                    return None
+                    return None, None, url
                 body = await self._read_body(response)
                 encoding = response.charset_encoding
-                return body, encoding, str(response.url)
+                return body, encoding, url
         raise PageError("Webpage redirect limit exceeded.")
 
     async def _keenable(self, url: str) -> ExtractionResult:
@@ -173,7 +181,7 @@ class PageFetcher:
                 raise ValueError
         except (ValueError, httpx.InvalidURL):
             raise PageError("Enter a valid HTTP(S) URL without credentials.") from None
-        return url.copy_with(fragment=None)
+        return url
 
     @staticmethod
     def _retry_delay(header: str | None, attempt: int) -> float:
