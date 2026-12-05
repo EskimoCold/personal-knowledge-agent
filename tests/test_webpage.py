@@ -1,11 +1,13 @@
 import asyncio
 import gzip
 import os
+import socket
 import ssl
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpcore
 import httpx
 import pytest
 
@@ -40,6 +42,119 @@ def html_response(body=ARTICLE, **kwargs):
         headers={"Content-Type": "text/html; charset=utf-8", **kwargs},
         stream=Chunks(body),
     )
+
+
+def address_records(*addresses):
+    return [
+        (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443, 0, 0))
+        if ":" in ip
+        else (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, 443))
+        for ip in addresses
+    ]
+
+
+def article_stream():
+    response = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: "
+        + str(len(ARTICLE)).encode()
+        + b"\r\n\r\n"
+        + ARTICLE
+    )
+    return httpcore.AsyncMockStream([response])
+
+
+@pytest.fixture
+async def network(monkeypatch):
+    resolve = AsyncMock(return_value=address_records("93.184.215.14"))
+    connect = AsyncMock(return_value=httpcore.AsyncMockStream([]))
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    return resolve, connect
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ("127.0.0.1",),
+        ("10.0.0.4",),
+        ("169.254.1.1",),
+        ("::1",),
+        ("fc00::1",),
+        ("::ffff:10.0.0.4",),
+        ("ff02::1",),
+        ("93.184.215.14", "fc00::1"),
+        (),
+    ],
+)
+async def test_open_refuses_non_public_or_missing_dns_destinations(network, addresses):
+    resolve, connect = network
+    resolve.return_value = address_records(*addresses)
+    async with PageFetcher.open() as fetcher:
+        with pytest.raises(PageError, match="public|resolve"):
+            await fetcher.fetch("https://article.test/")
+    connect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("address", ["93.184.215.14", "2606:4700::1111"])
+async def test_open_connects_to_validated_ip_with_original_https_hostname(
+    network, address
+):
+    resolve, connect = network
+    resolve.return_value = address_records(address)
+    stream = article_stream()
+    stream.start_tls = AsyncMock(return_value=stream)
+    stream.write = AsyncMock()
+    connect.return_value = stream
+
+    with patch(
+        "ssl.create_default_context", wraps=ssl.create_default_context
+    ) as tls_context:
+        async with PageFetcher.open() as fetcher:
+            page = await fetcher.fetch("https://article.test/")
+
+    assert "fresh vegetables" in page.text
+    assert connect.await_args.args[:2] == (address, 443)
+    assert stream.start_tls.await_args.kwargs["server_hostname"] == "article.test"
+    tls = stream.start_tls.await_args.kwargs["ssl_context"]
+    assert tls.check_hostname and tls.verify_mode == ssl.CERT_REQUIRED
+    assert tls_context.call_args.kwargs.get("cafile")
+    assert b"Host: article.test\r\n" in stream.write.await_args_list[0].args[0]
+
+
+async def test_open_tries_next_validated_address_after_connect_timeout(network):
+    resolve, connect = network
+    ipv6, ipv4 = "2606:4700::1111", "93.184.215.14"
+    resolve.return_value = address_records(ipv6, ipv4)
+    connect.side_effect = [httpcore.ConnectTimeout(), article_stream()]
+
+    async with PageFetcher.open() as fetcher:
+        page = await fetcher.fetch("https://article.test/")
+
+    assert "fresh vegetables" in page.text
+    first, second = connect.await_args_list
+    assert (first.args[0], second.args[0]) == (ipv6, ipv4)
+    assert 0 < first.kwargs["timeout"] < fetcher.settings.timeout_seconds
+    resolve.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        b"HTTP/1.1 302 Found\r\nLocation: https://redirect.test/\r\n",
+        b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\n",
+    ],
+)
+async def test_open_rechecks_dns_for_redirect_and_reconnect(network, response):
+    resolve, connect = network
+    resolve.side_effect = [address_records("93.184.215.14"), address_records("::1")]
+    connect.return_value = httpcore.AsyncMockStream(
+        [response + b"Content-Length: 0\r\nConnection: close\r\n\r\n"]
+    )
+    async with PageFetcher.open() as fetcher:
+        with pytest.raises(PageError, match="public"):
+            await fetcher.fetch("https://article.test/")
+    assert resolve.await_count == 2
+    connect.assert_awaited_once()
 
 
 class TestFetch:
@@ -152,6 +267,34 @@ class TestFetch:
 
         assert (await self.fetch(respond, url)).text == "Rendered article"
         assert len(requests) == 2
+
+    @pytest.mark.parametrize(
+        ("initial_url", "location", "target"),
+        [
+            (
+                "https://article.test/",
+                "https://rendered.test/#/article",
+                "https://rendered.test/#/article",
+            ),
+            (
+                "https://article.test/#/folder%2Farticle",
+                "/next",
+                "https://article.test/next#/folder%2Farticle",
+            ),
+        ],
+    )
+    async def test_keenable_uses_the_public_target_after_redirects(
+        self, initial_url, location, target
+    ):
+        def respond(request):
+            if request.url.host == "api.keenable.ai":
+                assert request.url.params["url"] == target
+                return httpx.Response(200, json={"content": "Rendered article"})
+            if request.url.host == "article.test" and request.url.path == "/":
+                return httpx.Response(302, headers={"Location": location})
+            return httpx.Response(200, headers={"Content-Type": "text/plain"})
+
+        assert (await self.fetch(respond, initial_url)).text == "Rendered article"
 
     @pytest.mark.parametrize("headers", ({}, {"Content-Length": "1"}))
     async def test_stream_limit_ignores_absent_or_misleading_content_length(
@@ -282,21 +425,6 @@ class TestFetch:
     @pytest.mark.parametrize(
         "url",
         (
-            "https://article.test/",
-            "http://localhost/",
-            "http://127.0.0.1/",
-            "http://10.0.0.1/",
-            "http://[::1]/",
-        ),
-    )
-    async def test_http_fetch_supports_hostnames_and_internal_ip_urls(self, url):
-        page = await self.fetch(lambda _: html_response(), url)
-        assert "fresh vegetables" in page.text
-        assert page.final_url == url
-
-    @pytest.mark.parametrize(
-        "url",
-        (
             "ftp://example.org/file",
             "https:///missing",
             "http://user:pass@example.org/",
@@ -310,18 +438,6 @@ class TestFetch:
         with pytest.raises(PageError):
             await self.fetch(lambda _: calls.append(1) or html_response(), url)
         assert calls == []
-
-    async def test_redirect_can_point_to_an_internal_address(self):
-        def respond(request):
-            if request.url.path == "/start":
-                return httpx.Response(
-                    302, headers={"Location": "http://127.0.0.1/article"}
-                )
-            return html_response()
-
-        page = await self.fetch(respond)
-        assert "fresh vegetables" in page.text
-        assert page.final_url == "http://127.0.0.1/article"
 
     @pytest.mark.parametrize(
         "location",

@@ -76,8 +76,9 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
     stage = "extraction"
     try:
         logger.info("source_extraction_started")
+        note = NoteInput(job.kind, job.value)
         async with asyncio.timeout(PROCESSING_TIMEOUT_SECONDS):
-            text = await extract_text(NoteInput(job.kind, job.value), fetcher)
+            text = await extract_text(note, fetcher)
         logger.info("source_extracted", source_characters=len(text))
         stage = "source_checkpoint"
         if not await db.renew_job(job, text=text):
@@ -89,7 +90,7 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
         if image and not text:
             result = ProcessedNote(text="", summary=None, tags=[])
         else:
-            result = await process(NoteInput("text", text), summarizer=summarizer)
+            result = await process(note, summarizer=summarizer, extracted_text=text)
         if embedder is not None:
             stage = "embedding"
             logger.info("embedding_started")
