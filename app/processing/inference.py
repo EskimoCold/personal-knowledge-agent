@@ -9,7 +9,9 @@ from app.processing.summarizer import Summarizer
 
 
 class NoteSummarizer(Protocol):
-    def summarize(self, text: str) -> tuple[str, list[str]]: ...
+    def summarize(
+        self, text: str, *, article: bool = False
+    ) -> tuple[str, list[str]]: ...
 
 
 async def run_native[T](call: Callable[[], T], stop_event: Event | None = None) -> T:
@@ -35,10 +37,12 @@ class LocalInference:
         self._lock = Lock()
         self._stopped = Event()
 
-    def summarize(self, text: str) -> tuple[str, list[str]]:
+    def summarize(self, text: str, *, article: bool = False) -> tuple[str, list[str]]:
         with self._lock:
             if self._stopped.is_set():
                 raise ProcessingError("Local model is shutting down.")
+            if article:
+                return self._summarizer.summarize(text, article=True)
             return self._summarizer.summarize(text)
 
     def search(self, request: SearchRequest, stop_event: Event) -> SearchResult:

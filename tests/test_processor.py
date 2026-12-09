@@ -6,6 +6,7 @@ import pytest
 import structlog
 
 from app.notes.models import NoteInput
+from app.processing.inference import LocalInference
 from app.processing.processor import process
 from app.processing.worker import run_once
 
@@ -69,6 +70,7 @@ class TestProcessor:
         assert result.text == text
         assert result.summary == "An English model summary."
         assert result.tags == ["science"]
+        self.summarizer.summarize.assert_called_once_with(text, article=True)
 
     async def test_worker_persists_article_and_embeds_summary(self):
         from app.notes.models import Embedding
@@ -76,7 +78,9 @@ class TestProcessor:
 
         job = SimpleNamespace(id=1, kind="url", value="https://article.test/")
         db = SimpleNamespace(
-            claim_job=AsyncMock(return_value=job), finish_job=AsyncMock()
+            claim_job=AsyncMock(return_value=job),
+            finish_job=AsyncMock(),
+            renew_job=AsyncMock(return_value=True),
         )
         fetcher = SimpleNamespace(
             fetch=AsyncMock(
@@ -87,10 +91,12 @@ class TestProcessor:
         )
         embedding = Embedding("test", [1.0])
         embedder = SimpleNamespace(embed=AsyncMock(return_value=embedding))
-        assert await self.run_job(db, embedder, fetcher)
+        assert await run_once(db, embedder, fetcher, LocalInference(self.summarizer))
         finish = db.finish_job.await_args
         assert finish.args[1].text == "Article body"
         assert finish.kwargs["embedding"] == embedding
+        self.summarizer.summarize.assert_called_once_with("Article body", article=True)
+        fetcher.fetch.assert_awaited_once_with(job.value)
         embedder.embed.assert_awaited_once_with(
             "An English model summary.", document=True
         )
