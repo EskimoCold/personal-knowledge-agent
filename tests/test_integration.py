@@ -173,6 +173,31 @@ class TestPostgresIntegration:
         output, _ = await migration.communicate()
         assert migration.returncode == 0, output.decode(errors="replace")
 
+    async def test_youtube_title_is_searchable_with_original_link(self):
+        db = await self.start_database()
+        url = "https://youtu.be/QwErTy-_123?t=13"
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/notes", auth=("1", "first"), json={"value": url}
+            )
+        note_id = response.json()["id"]
+        title = "A guide to urban gardens"
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(200, json={"title": title})
+        )
+        vector = Embedding("video", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        async with httpx.AsyncClient(transport=transport) as client:
+            assert await self.run_job(
+                db, embedder, PageFetcher(client, WebpageConfig())
+            )
+        self.summarizer.summarize.assert_not_called()
+        embedder.embed.assert_awaited_once_with(title, document=True)
+        [found] = await db.list_notes("1", "urban gardens")
+        assert found.status == "ready"
+        assert (found.id, found.value, found.text) == (note_id, url, title)
+        assert not await db.list_notes("2", "urban gardens")
+
     async def test_submission_processing_and_owner_scoped_search(self):
         db = await self.start_database()
         with TestClient(web.app) as client:

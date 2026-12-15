@@ -102,7 +102,7 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
                         )
                     else:
                         embedding = await embedder.embed(
-                            result.summary or "", document=True
+                            result.summary or result.text, document=True
                         )
                 logger.info("embedding_completed")
             except (EmbeddingError, TimeoutError):
