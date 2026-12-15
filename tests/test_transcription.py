@@ -46,8 +46,9 @@ async def test_unconfigured_transcription_is_a_safe_error(monkeypatch):
         await transcription.transcribe_audio(b"OggS")
 
 
+@pytest.mark.parametrize("speech", ["Привет, мир!", ""])
 async def test_local_transcript_is_read_and_private_files_are_removed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, speech
 ):
     model = tmp_path / "model.bin"
     model.touch()
@@ -72,11 +73,15 @@ async def test_local_transcript_is_read_and_private_files_are_removed(
         assert input_data is None
         path = Path(args[args.index("--output-file") + 1]).with_suffix(".txt")
         temporary_directory = path.parent
-        path.write_text("  Привет, мир!\n", encoding="utf-8")
+        path.write_text(f" [BLANK_AUDIO] \n  {speech}\n", encoding="utf-8")
 
     monkeypatch.setattr(transcription, "_run_command", command)
 
-    assert await transcription.transcribe_audio(b"OggS") == "Привет, мир!"
+    if speech:
+        assert await transcription.transcribe_audio(b"OggS") == speech
+    else:
+        with pytest.raises(ProcessingError, match="No speech"):
+            await transcription.transcribe_audio(b"OggS")
     assert temporary_directory is not None
     assert not temporary_directory.exists()
 

@@ -49,8 +49,11 @@ async def transcribe_audio(audio: bytes) -> str:
                 timeout=WHISPER_TIMEOUT_SECONDS,
                 error="Local audio transcription failed.",
             )
-            transcript = (
-                output_path.with_suffix(".txt").read_text(encoding="utf-8").strip()
+            output = output_path.with_suffix(".txt").read_text(encoding="utf-8")
+            transcript = "\n".join(
+                line.strip()
+                for line in output.splitlines()
+                if line.strip() not in {"", "[BLANK_AUDIO]"}
             )
     except (OSError, UnicodeError):
         raise ProcessingError("Local audio transcription failed.") from None

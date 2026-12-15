@@ -584,7 +584,7 @@ class TestPostgresIntegration:
                 b"OggSvoice": "Cinnamon tea recipe",
             }.__getitem__
         )
-        monkeypatch.setattr("app.processing.worker.transcribe_audio", transcript)
+        monkeypatch.setattr("app.processing.transcription.transcribe_audio", transcript)
         vector = Embedding("audio", [1.0, 0.0])
         embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
         assert await self.run_job(db, embedder)
