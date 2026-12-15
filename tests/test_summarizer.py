@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import Mock, patch
@@ -9,7 +10,7 @@ import structlog
 
 from app.processing.exceptions import ProcessingError
 from app.processing.model_config import ModelConfig
-from app.processing.summarizer import Summarizer, open_summarizer
+from app.processing.summarizer import Summarizer, open_models, open_summarizer
 
 
 class FakeModel:
@@ -45,6 +46,30 @@ class FakeModel:
                 }
             ]
         }
+
+
+class ChunkModel(FakeModel):
+    metadata: ClassVar[dict[str, str]] = {
+        "tokenizer.chat_template": "<chunk-template>"
+        + FakeModel.metadata["tokenizer.chat_template"]
+    }
+
+    def tokenize(self, text, **kwargs):
+        return [token for byte in text for token in (byte + 256, byte + 256)]
+
+
+def fake_runtime(monkeypatch, *models):
+    def grammar(schema, **_kwargs):
+        return "map" if json.loads(schema)["required"] == ["summary"] else "final"
+
+    for model in models:
+        model.close = Mock()
+    factory = Mock(side_effect=models)
+    runtime = SimpleNamespace(
+        Llama=factory, LlamaGrammar=SimpleNamespace(from_json_schema=grammar)
+    )
+    monkeypatch.setitem(sys.modules, "llama_cpp", runtime)
+    return factory
 
 
 class TestSummarizer:
@@ -120,6 +145,7 @@ class TestSummarizer:
             os.environ,
             {
                 "MODEL_PATH": __file__,
+                "CHUNK_MODEL_PATH": "  /models/chunk.gguf  ",
                 "MODEL_CONTEXT_SIZE": "6144",
                 "MODEL_GPU_LAYERS": "12",
             },
@@ -131,6 +157,7 @@ class TestSummarizer:
             6144,
             12,
         )
+        assert config.chunk_model_path == "/models/chunk.gguf"
         for settings in [
             {"max_tokens": 0},
             {"max_tokens": 4096},
@@ -262,3 +289,99 @@ class TestSummarizer:
             open_summarizer(),
         ):
             pytest.fail("No model must not produce stub summaries")
+
+    @pytest.mark.parametrize(
+        ("article", "source", "expected_chunks"),
+        [
+            (False, "The clinic enrolled 36 adults.", 0),
+            (True, "The clinic enrolled 36 adults.", 1),
+            (False, "A complete paragraph.\n\n" * 140, 2),
+            (True, "unbroken" * 400, 2),
+        ],
+        ids=["note", "short-article", "paragraphs", "unbroken"],
+    )
+    def test_summary_routes_each_stage_to_its_own_model(
+        self, tmp_path, monkeypatch, article, source, expected_chunks
+    ):
+        final_path, chunk_path = tmp_path / "final.gguf", tmp_path / "chunk.gguf"
+        final_path.touch()
+        chunk_path.touch()
+        final_model, chunk_model = FakeModel(), ChunkModel()
+        factory = fake_runtime(monkeypatch, final_model, chunk_model)
+        monkeypatch.setenv("CHUNK_MODEL_PATH", "ignored.gguf")
+        config = ModelConfig(
+            model_path=str(final_path), chunk_model_path=str(chunk_path)
+        )
+
+        with open_summarizer(config) as summarizer:
+            summary, tags = summarizer.summarize(source, article=article)
+
+        assert [c.kwargs["model_path"] for c in factory.call_args_list] == [
+            str(final_path.resolve()),
+            str(chunk_path.resolve()),
+        ]
+        assert "trial" in summary
+        assert tags == ["science"]
+        (final_call,) = final_model.calls
+        assert final_call["grammar"] == "final"
+        final_prompt = bytes(final_call["prompt"]).decode()
+        assert "<chunk-template>" not in final_prompt
+        if expected_chunks <= 1:
+            assert len(chunk_model.calls) == expected_chunks
+        else:
+            assert len(chunk_model.calls) >= expected_chunks
+        pieces = []
+        for call in chunk_model.calls:
+            assert call["grammar"] == "map"
+            assert len(call["prompt"]) + call["max_tokens"] <= config.context_size
+            rendered = bytes(token - 256 for token in call["prompt"][::2]).decode()
+            assert rendered.startswith("<chunk-template>")
+            pieces.append(rendered.split("<source>\n", 1)[1].split("\n</source>", 1)[0])
+        if pieces:
+            assert "".join(pieces) == source
+            assert "Section 1: The source describes a trial." in final_prompt
+            assert source not in final_prompt
+        else:
+            assert source in final_prompt
+        final_model.close.assert_called_once()
+        chunk_model.close.assert_called_once()
+
+    def test_model_loader_is_lazy_and_reuses_resolved_paths(
+        self, tmp_path, monkeypatch
+    ):
+        model_path, alias = tmp_path / "default.gguf", tmp_path / "alias.gguf"
+        model_path.touch()
+        alias.symlink_to(model_path)
+        model = FakeModel()
+        factory = fake_runtime(monkeypatch, model)
+        config = ModelConfig(model_path=str(model_path))
+
+        with open_models(config) as get_model:
+            factory.assert_not_called()
+            assert get_model() is get_model(" ") is get_model(str(alias))
+            factory.assert_called_once()
+            model.close.assert_not_called()
+
+        model.close.assert_called_once()
+
+    def test_failure_during_chunk_model_startup_closes_acquired_models(
+        self, tmp_path, monkeypatch
+    ):
+        default, chunk = tmp_path / "default.gguf", tmp_path / "chunk.gguf"
+        default.touch()
+        chunk.touch()
+        default_model, broken_model = FakeModel(), FakeModel()
+        broken_model.metadata = {}
+        fake_runtime(monkeypatch, default_model, broken_model)
+
+        config = ModelConfig(model_path=str(default), chunk_model_path=str(chunk))
+        with (
+            pytest.raises(KeyError, match="tokenizer.chat_template"),
+            open_summarizer(config),
+        ):
+            pytest.fail(
+                "Startup succeeded with a chunk model missing its chat template"
+            )
+
+        default_model.close.assert_called_once()
+        broken_model.close.assert_called_once()

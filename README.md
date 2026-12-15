@@ -15,6 +15,10 @@ The first command downloads the pinned EmbeddingGemma 2 weights into a persisten
 
 Meaning search retrieves a shortlist from Postgres. The worker's local Qwen model reranks up to 12 matches using their saved text and can answer a question with links to supporting notes. Photos without captions keep their vector ranking. When the model is busy or unavailable, search shows the original vector matches. The worker shares one loaded model with note summarization. Its HTTP endpoint is for trusted Compose services on the project network, and Compose leaves the worker port unpublished.
 
+### Article summaries
+
+`MODEL_PATH` writes final summaries and assigns tags. By default it also summarizes each article section. Set `CHUNK_MODEL_PATH=/models/another.gguf` to use a second local model for sections of articles and oversized notes. Short text notes go straight to the final model. Both files need compatible chat templates and use the same context size and GPU settings. Each distinct file stays loaded, so allow memory for both.
+
 ### NVIDIA GPU
 
 On a host with a compatible NVIDIA driver and [NVIDIA Container Toolkit](https://docs.docker.com/engine/containers/gpu/), use the GPU override:

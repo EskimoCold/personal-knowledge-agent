@@ -1,8 +1,11 @@
 import json
 import time
-from contextlib import contextmanager
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
+from typing import Protocol
 
 import structlog
 import yaml
@@ -20,6 +23,7 @@ class Summarizer:
         self.model = model
         self.grammars = grammars
         self.config = config
+        self.chunk_model: Summarizer | None = None
         self.prompt = json.loads((ROOT / "prompt.json").read_text())
         self.tags = yaml.safe_load((ROOT / "tags.yaml").read_text())["tags"]
         self.template = ImmutableSandboxedEnvironment().from_string(
@@ -217,15 +221,16 @@ class Summarizer:
         if fits and not article:
             result = self._generate(text, short_note=short_note)
         else:
+            chunk_model = self.chunk_model or self
             logger.info("source_chunking_started")
-            parts = self._chunks(text)
+            parts = chunk_model._chunks(text)
             logger.info("source_chunked", chunks=len(parts))
             sections = []
             for index, part in enumerate(parts, 1):
                 with structlog.contextvars.bound_contextvars(
                     chunk=index, chunks=len(parts)
                 ):
-                    sections.append(self._generate(part, True)["summary"])
+                    sections.append(chunk_model._generate(part, True)["summary"])
             combined = "\n\n".join(
                 f"Section {i + 1}: {s}" for i, s in enumerate(sections)
             )
@@ -240,16 +245,54 @@ class Summarizer:
         return result["summary"], result["tags"]
 
 
+class ModelLoader(Protocol):
+    def __call__(self, path: str = "") -> Summarizer: ...
+
+
 @contextmanager
-def open_summarizer(config: ModelConfig | None = None):
+def open_models(config: ModelConfig | None = None) -> Iterator[ModelLoader]:
+    """Keep one model per resolved path open for the duration of the context."""
     config = config if config is not None else ModelConfig.from_env()
-    if not config.model_path or not Path(config.model_path).is_file():
-        logger.error(
-            "model_configuration_failed",
-            reason="model_file_not_found",
-            model_path=config.model_path,
-        )
-        raise ValueError("Set MODEL_PATH to a local Qwen3-4B-Instruct-2507 GGUF file.")
+    models: dict[Path, Summarizer] = {}
+    with ExitStack() as stack:
+
+        def get_model(path: str = "") -> Summarizer:
+            override_path = path.strip()
+            model_path = override_path or config.model_path
+            resolved = Path(model_path).resolve()
+            if resolved not in models:
+                if not model_path or not resolved.is_file():
+                    logger.error(
+                        "model_configuration_failed",
+                        reason="model_file_not_found",
+                        model_path=model_path,
+                    )
+                    if not override_path:
+                        raise ValueError("Set MODEL_PATH to a local GGUF file.")
+                    if override_path == config.chunk_model_path.strip():
+                        raise ValueError("Set CHUNK_MODEL_PATH to a local GGUF file.")
+                    raise ValueError("Set the model override to a local GGUF file.")
+                models[resolved] = stack.enter_context(
+                    _open_model(replace(config, model_path=str(resolved)))
+                )
+            return models[resolved]
+
+        yield get_model
+
+
+@contextmanager
+def open_summarizer(config: ModelConfig | None = None) -> Iterator[Summarizer]:
+    config = config if config is not None else ModelConfig.from_env()
+    with open_models(config) as get_model:
+        summarizer = get_model()
+        chunk_model = get_model(config.chunk_model_path)
+        if chunk_model is not summarizer:
+            summarizer.chunk_model = chunk_model
+        yield summarizer
+
+
+@contextmanager
+def _open_model(config: ModelConfig) -> Iterator[Summarizer]:
 
     from llama_cpp import Llama, LlamaGrammar
 
@@ -306,12 +349,12 @@ def open_summarizer(config: ModelConfig | None = None):
     except Exception as exc:
         logger.error("model_load_failed", error_type=type(exc).__name__, error=str(exc))
         raise
-    logger.info(
-        "model_loaded",
-        duration_seconds=round(time.perf_counter() - started, 3),
-        gpu_layers=config.gpu_layers,
-    )
     try:
+        logger.info(
+            "model_loaded",
+            duration_seconds=round(time.perf_counter() - started, 3),
+            gpu_layers=config.gpu_layers,
+        )
         yield Summarizer(model, grammars, config)
     finally:
         model.close()
