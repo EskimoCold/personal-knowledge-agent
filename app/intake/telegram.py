@@ -142,11 +142,10 @@ async def download_telegram_file(
     return bytes(data)
 
 
-def _largest_photo_file_id(sizes: object) -> str:
+def _photo_file_ids(sizes: object) -> list[str]:
     if not isinstance(sizes, list):
         raise TelegramFileRejected
-    largest = 0
-    file_id = None
+    candidates = []
     for size in sizes:
         if not isinstance(size, dict):
             continue
@@ -157,16 +156,13 @@ def _largest_photo_file_id(sizes: object) -> str:
             and width > 0
             and type(height) is int
             and height > 0
-            and largest < width * height <= MAX_IMAGE_PIXELS
+            and width * height <= MAX_IMAGE_PIXELS
             and isinstance(candidate, str)
             and candidate
             and _file_size_allowed(size.get("file_size"), MAX_IMAGE_BYTES)
         ):
-            largest = width * height
-            file_id = candidate
-    if file_id is None:
-        raise TelegramFileRejected
-    return file_id
+            candidates.append((width * height, candidate))
+    return [file_id for _, file_id in sorted(candidates, reverse=True)]
 
 
 async def _prepare_photo(
@@ -175,11 +171,18 @@ async def _prepare_photo(
     caption = message.get("caption", "")
     if not isinstance(caption, str):
         raise TelegramFileRejected
-    file_id = _largest_photo_file_id(message["photo"])
-    image = await download_telegram_file(client, file_id, max_bytes=MAX_IMAGE_BYTES)
-    photo, media_type = await to_thread(decode_photo, image)
-    photo.close()
-    return NoteInput.from_photo(caption, image, media_type)
+    for file_id in _photo_file_ids(message["photo"]):
+        try:
+            image = await download_telegram_file(
+                client, file_id, max_bytes=MAX_IMAGE_BYTES
+            )
+            photo, media_type = await to_thread(decode_photo, image)
+        except ValueError:
+            # Telegram may omit the byte size until getFile or download.
+            continue
+        photo.close()
+        return NoteInput.from_photo(caption, image, media_type)
+    raise TelegramFileRejected
 
 
 def search_reply(query: str) -> str:

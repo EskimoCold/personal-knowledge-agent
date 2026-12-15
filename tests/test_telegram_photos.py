@@ -121,6 +121,34 @@ async def test_photo_without_local_embeddings_does_not_download(monkeypatch):
     db.enqueue.assert_not_awaited()
 
 
+async def test_unannounced_oversize_uses_smaller_variant(monkeypatch):
+    monkeypatch.setenv("LOCAL_EMBEDDINGS_URL", "http://embeddings/v1/embeddings")
+    image = BytesIO()
+    Image.new("RGB", (10, 10)).save(image, "PNG")
+    attempts = []
+
+    def respond(request):
+        if request.url.path.endswith("/getFile"):
+            file_id = json.loads(request.content)["file_id"]
+            attempts.append(file_id)
+            if file_id == "large":
+                return telegram_result({"file_path": "big.jpg", "file_size": 9_000_000})
+            return telegram_result({"file_path": "small.png"})
+        if request.method == "GET":
+            assert request.url.path.endswith("/small.png")
+            return httpx.Response(200, content=image.getvalue())
+        return telegram_result({})
+
+    update = photo_update(photo=[photo_size("small", 10, 10), photo_size("large")])
+    db = Mock(enqueue=AsyncMock(return_value=7))
+    async with httpx.AsyncClient(
+        base_url=API, transport=httpx.MockTransport(respond)
+    ) as client:
+        await telegram.handle_update(client, db, {42}, update)
+    assert attempts == ["large", "small"]
+    assert db.enqueue.await_args.args[1].image == image.getvalue()
+
+
 class OversizeStream(httpx.AsyncByteStream):
     def __init__(self):
         self.closed = False
