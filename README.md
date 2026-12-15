@@ -1,6 +1,8 @@
 # Personal Knowledge Agent
 
-University information security project. Save notes and links from a browser or Telegram, process them in a worker, and search the results.
+University information security project. Save notes, articles and YouTube links from a browser or Telegram, process them in a worker, and search the results.
+
+Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
 
 ## Local photo and semantic search
 
@@ -12,12 +14,6 @@ docker compose --profile embeddings up --build -d
 ```
 
 The first command downloads the pinned EmbeddingGemma 2 weights into a persistent volume and waits for the model to load. Open the web app at `http://127.0.0.1:8000` to save a note or upload a JPEG or PNG up to 8 MiB and 16 megapixels. After the worker marks the note ready, choose **Meaning** search to find it by meaning or visual details. Notes indexed with a different embedding model remain available through keyword search.
-
-### Video links
-
-Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
-
-### Meaning search
 
 Meaning search retrieves a shortlist from Postgres. The worker's local Qwen model reranks up to 12 matches using their saved text and can answer a question with links to supporting notes. Photos without captions keep their vector ranking. When the model is busy or unavailable, search shows the original vector matches. The worker shares one loaded model with note summarization. Its HTTP endpoint is for trusted Compose services on the project network, and Compose leaves the worker port unpublished.
 
