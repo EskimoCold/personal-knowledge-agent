@@ -2,6 +2,10 @@
 
 University information security project. Save notes and links from a browser or Telegram, process them in a worker, and search the results.
 
+## Article privacy
+
+The worker first fetches articles directly. By default, if the page has no readable text or is not HTML, it sends the final URL (including query and fragment) to Keenable for extraction. Set `KEENABLE_ENABLED=false` in `.env` and recreate the worker to disable this fallback. Unreadable pages then fail locally. Normal article fetching still contacts the destination.
+
 ## Local photo and semantic search
 
 Copy `.env.example` to `.env`, configure `PKA_WEB_USERS`, and put the Qwen GGUF file named by `MODEL_PATH` in `./models`. Set `LOCAL_EMBEDDINGS_URL=http://embeddings:8000/v1/embeddings` and leave the other `EMBEDDINGS_*` settings empty.
