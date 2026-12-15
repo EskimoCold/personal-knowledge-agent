@@ -197,6 +197,21 @@ class TestPostgresIntegration:
         assert found.status == "ready"
         assert (found.id, found.value, found.text) == (note_id, url, title)
         assert not await db.list_notes("2", "urban gardens")
+        [match] = await db.search_similar("1", vector)
+        assert match.id == note_id
+        assert not await db.search_similar("2", vector)
+
+    async def test_unavailable_youtube_video_keeps_link(self):
+        db = await self.start_database()
+        url = "https://youtu.be/QwErTy-_123?t=13"
+        note_id = await db.enqueue("1", NoteInput.from_text(url))
+        transport = httpx.MockTransport(lambda request: httpx.Response(404))
+        async with httpx.AsyncClient(transport=transport) as client:
+            assert await self.run_job(db, fetcher=PageFetcher(client, WebpageConfig()))
+        self.summarizer.summarize.assert_not_called()
+        [failed] = await db.list_notes("1", url)
+        assert (failed.id, failed.status, failed.text) == (note_id, "failed", None)
+        assert failed.value == url
 
     async def test_submission_processing_and_owner_scoped_search(self):
         db = await self.start_database()
