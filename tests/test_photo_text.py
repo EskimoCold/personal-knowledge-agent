@@ -61,6 +61,39 @@ async def test_providers_are_disabled_by_default(monkeypatch):
     )
 
 
+@pytest.mark.parametrize("palette", [True, False])
+async def test_transparent_text_stays_hidden_for_both_providers(monkeypatch, palette):
+    source = Image.open(BytesIO(photo())).convert("RGB")
+    if palette:
+        source = source.quantize(colors=2)
+        source.info["transparency"] = bytes(256)
+    else:
+        source.putalpha(0)
+    output = BytesIO()
+    source.save(output, format="PNG")
+    received = []
+
+    def respond(request):
+        received.append(b64decode(json.loads(request.content)["images"][0]))
+        return description("Blank page")
+
+    async def recognize(image, languages):
+        received.append(image)
+        return ""
+
+    mock_ollama(monkeypatch, respond)
+    monkeypatch.setattr(photo_text, "_recognize", recognize)
+    monkeypatch.setenv("PHOTO_OCR_LANGUAGES", "eng")
+    assert (
+        await photo_text.enrich_photo(output.getvalue(), "")
+        == "Photo description: Blank page"
+    )
+    assert len(received) == 2
+    for data in received:
+        with Image.open(BytesIO(data)) as decoded:
+            assert decoded.getextrema() == ((255, 255),) * 3
+
+
 async def test_description_sends_oriented_photo_without_metadata(monkeypatch):
     image = Image.new("RGB", (90, 30), "blue")
     exif = Image.Exif()

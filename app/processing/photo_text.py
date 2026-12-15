@@ -44,7 +44,7 @@ async def enrich_photo(image: bytes, caption: str) -> str:
 
 
 def _encode_photo(data: bytes) -> bytes:
-    image, _ = decode_photo(data)
+    image, _ = decode_photo(data, flatten_alpha=True)
     with image, BytesIO() as output:
         image.info.clear()
         image.save(output, format="JPEG", quality=85)

@@ -7,7 +7,7 @@ MAX_IMAGE_PIXELS = 16_000_000
 IMAGE_TYPES = {"JPEG": "image/jpeg", "PNG": "image/png"}
 
 
-def decode_photo(data: bytes) -> tuple[Image.Image, str]:
+def decode_photo(data: bytes, *, flatten_alpha: bool = False) -> tuple[Image.Image, str]:
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise ValueError("Upload a photo up to 8 MiB.")
     try:
@@ -18,6 +18,13 @@ def decode_photo(data: bytes) -> tuple[Image.Image, str]:
                 raise ValueError("Upload a still JPEG or PNG photo.")
             raw.verify()
         with Image.open(BytesIO(data), formats=tuple(IMAGE_TYPES)) as raw:
-            return ImageOps.exif_transpose(raw).convert("RGB"), IMAGE_TYPES[raw.format]
+            oriented = ImageOps.exif_transpose(raw)
+            if flatten_alpha and oriented.has_transparency_data:
+                # Do not expose invisible RGB values when preparing OCR or JPEG.
+                rgba = oriented.convert("RGBA")
+                rendered = Image.new("RGB", rgba.size, "white")
+                rendered.paste(rgba, mask=rgba.getchannel("A"))
+                return rendered, IMAGE_TYPES[raw.format]
+            return oriented.convert("RGB"), IMAGE_TYPES[raw.format]
     except (Image.DecompressionBombError, OSError, SyntaxError):
         raise ValueError("Upload a valid JPEG or PNG photo.") from None
