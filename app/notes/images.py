@@ -7,7 +7,9 @@ MAX_IMAGE_PIXELS = 16_000_000
 IMAGE_TYPES = {"JPEG": "image/jpeg", "PNG": "image/png"}
 
 
-def decode_photo(data: bytes, *, flatten_alpha: bool = False) -> tuple[Image.Image, str]:
+def decode_photo(
+    data: bytes, *, flatten_alpha: bool = False
+) -> tuple[Image.Image, str]:
     if not data or len(data) > MAX_IMAGE_BYTES:
         raise ValueError("Upload a photo up to 8 MiB.")
     try:
