@@ -436,6 +436,30 @@ class TestWeb:
         assert "Semantic search is unavailable." in response.text
         self.db.search_similar.assert_not_awaited()
 
+    def test_deadline_does_not_wait_for_canceled_database_cleanup(self, monkeypatch):
+        from threading import Event
+
+        release, finished = Event(), Event()
+
+        async def stalled(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.to_thread(release.wait, 2)
+                finished.set()
+
+        monkeypatch.setattr(web, "SEARCH_TIMEOUT_SECONDS", 0.05)
+        self.embedder = SimpleNamespace(embed=AsyncMock())
+        self.db.search_similar.side_effect = stalled
+        with TestClient(web.app) as client:
+            try:
+                response = client.get("/?q=query&mode=semantic", auth=self.auth)
+                assert "Semantic search is unavailable." in response.text
+                assert not finished.is_set()
+            finally:
+                release.set()
+        assert finished.is_set()
+
     def test_unavailable_llm_search_preserves_vector_results(self):
         self.embedder = SimpleNamespace(embed=AsyncMock())
         self.search_client = SimpleNamespace(

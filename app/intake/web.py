@@ -39,7 +39,35 @@ async def lifespan(app: FastAPI):
         open_embedder() as embedder,
         open_search_client() as search_client,
     ):
-        yield {"db": db, "embedder": embedder, "search_client": search_client}
+        pending = set()
+        try:
+            yield {
+                "db": db,
+                "embedder": embedder,
+                "search_client": search_client,
+                "pending_searches": pending,
+            }
+        finally:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def search_stage(coroutine, pending: set[asyncio.Task]):
+    task = asyncio.create_task(coroutine)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # A pool connection may need time to reset. Drain it before shutdown
+        # without holding up the timed-out HTTP response.
+        task.cancel()
+        pending.add(task)
+
+        def finished(done):
+            pending.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        raise
 
 
 app = FastAPI(
@@ -173,18 +201,23 @@ async def home(
             deadline = asyncio.get_running_loop().time() + SEARCH_TIMEOUT_SECONDS
             try:
                 async with asyncio.timeout_at(deadline):
-                    embedding = await embedder.embed(query)
+                    pending = request.state.pending_searches
+                    embedding = await search_stage(embedder.embed(query), pending)
                     pool_limit = (
                         max(result_limit, MAX_SEARCH_CANDIDATES)
                         if search_client is not None
                         else result_limit
                     )
-                    notes = await db.search_similar(
-                        owner_id, embedding, limit=pool_limit
+                    notes = await search_stage(
+                        db.search_similar(owner_id, embedding, limit=pool_limit),
+                        pending,
                     )
                     if search_client is not None and notes:
-                        notes, explanation = await enhance_semantic_results(
-                            search_client, query, notes, deadline
+                        notes, explanation = await search_stage(
+                            enhance_semantic_results(
+                                search_client, query, notes, deadline
+                            ),
+                            pending,
                         )
             except (EmbeddingError, TimeoutError):
                 if notes:
