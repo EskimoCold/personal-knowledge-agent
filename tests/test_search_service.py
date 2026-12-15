@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.processing.exceptions import InferenceBusy, ProcessingError, SearchUnavailable
 from app.processing.inference import LocalInference, run_native
+from app.processing.model_config import ModelConfig
 from app.processing.search import SearchRequest, SearchResult
 from app.processing.search_client import SearchClient
 from app.processing.search_service import create_search_app
@@ -61,9 +62,11 @@ def test_search_endpoint_bounds_body_before_parsing():
 
 def test_search_deadline_signals_native_inference(monkeypatch, search_request):
     monkeypatch.setattr("app.processing.search_service.SEARCH_TIMEOUT_SECONDS", 0.02)
+    canceled = Event()
 
-    def timed_search(request, stop_event):
+    def timed_search(request, stop_event, *, publish_ranking):
         assert stop_event.wait(2)
+        canceled.set()
         raise ProcessingError("Canceled.")
 
     @asynccontextmanager
@@ -72,8 +75,88 @@ def test_search_deadline_signals_native_inference(monkeypatch, search_request):
 
     with TestClient(create_search_app(lifespan)) as client:
         response = client.post("/search", json=search_request.model_dump())
+        assert canceled.wait(2)
 
     assert response.status_code == 503
+
+
+@pytest.mark.parametrize("budget", ["NaN", "inf", "0", "-1", "invalid"])
+def test_search_rejects_invalid_budget(search_request, budget):
+    inference = SimpleNamespace(search=Mock())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield {"inference": inference}
+
+    with TestClient(create_search_app(lifespan)) as client:
+        response = client.post(
+            "/search",
+            json=search_request.model_dump(),
+            headers={"X-Search-Budget": budget},
+        )
+
+    assert response.status_code == 400
+    inference.search.assert_not_called()
+
+
+def test_slow_answer_returns_ranking_and_holds_native_lock(monkeypatch):
+    monkeypatch.setattr("app.processing.search._search_grammar", lambda *args: None)
+    started, canceled, release = Event(), Event(), Event()
+
+    def model(complete):
+        return SimpleNamespace(
+            config=ModelConfig(),
+            chat_tokens=lambda *args: [1],
+            complete=complete,
+        )
+
+    def slow_answer(*args, stop_event):
+        started.set()
+        assert stop_event.wait(2)
+        canceled.set()
+        assert release.wait(2)
+        return {
+            "choices": [
+                {"finish_reason": "stop", "text": '{"answer":"Noon.","citations":[1]}'}
+            ]
+        }
+
+    reranker = model(
+        lambda *args, **kwargs: {
+            "choices": [{"finish_reason": "stop", "text": '{"ranked_ids":[2,1]}'}]
+        }
+    )
+    inference = LocalInference(reranker, answer_model=model(slow_answer))
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield {"inference": inference}
+        finally:
+            await run_native(inference.stop)
+
+    request = SearchRequest(
+        query="When is the meeting?",
+        candidates=[{"id": 42, "text": "Meeting."}, {"id": 14, "text": "At noon."}],
+    )
+    with TestClient(create_search_app(lifespan)) as client:
+        try:
+            response = client.post(
+                "/search",
+                json=request.model_dump(),
+                headers={"X-Search-Budget": "0.5"},
+            )
+            assert started.is_set()
+            assert canceled.wait(1)
+            assert response.status_code == 200
+            assert response.json() == {
+                "ranked_ids": [14, 42],
+                "answer": None,
+                "citations": [],
+            }
+            assert client.post("/search", json=request.model_dump()).status_code == 503
+        finally:
+            release.set()
 
 
 @pytest.mark.parametrize("status,id", [(200, 14), (200, 99), (503, 14)])
@@ -91,6 +174,23 @@ async def test_client_rejects_unknown_sources_and_unavailable_workers(
         else:
             with pytest.raises(SearchUnavailable):
                 await search.search(search_request)
+
+
+async def test_client_propagates_and_enforces_remaining_budget(search_request):
+    canceled = asyncio.Event()
+
+    async def slow_worker(request):
+        assert request.headers["X-Search-Budget"] == "0.02"
+        try:
+            await asyncio.Event().wait()
+        finally:
+            canceled.set()
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_worker)) as client:
+        search = SearchClient(client, httpx.URL("http://worker:8000/search"))
+        with pytest.raises(SearchUnavailable):
+            await search.search(search_request, budget=0.02)
+    assert canceled.is_set()
 
 
 async def test_cancellation_does_not_release_the_model_during_summarization(

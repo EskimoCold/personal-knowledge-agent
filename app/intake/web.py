@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -23,7 +24,11 @@ from app.processing.embeddings import EmbeddingError, open_embedder
 from app.processing.exceptions import SearchUnavailable
 from app.processing.search import SearchCandidate, SearchRequest
 from app.processing.search_client import SearchClient, open_search_client
-from app.processing.search_config import MAX_SEARCH_CANDIDATES, MAX_SOURCE_CHARS
+from app.processing.search_config import (
+    MAX_SEARCH_CANDIDATES,
+    MAX_SOURCE_CHARS,
+    SEARCH_TIMEOUT_SECONDS,
+)
 from app.storage.postgres import open_postgres
 
 
@@ -100,7 +105,7 @@ def search_evidence(note: Note) -> str:
 
 
 async def enhance_semantic_results(
-    client: SearchClient, query: str, notes: list[Note]
+    client: SearchClient, query: str, notes: list[Note], deadline: float
 ) -> tuple[list[Note], SearchExplanation]:
     candidates = []
     sources = {}
@@ -114,7 +119,10 @@ async def enhance_semantic_results(
         return notes, SearchExplanation("Matching notes have no text to answer from.")
 
     try:
-        result = await client.search(SearchRequest(query=query, candidates=candidates))
+        result = await client.search(
+            SearchRequest(query=query, candidates=candidates),
+            budget=deadline - asyncio.get_running_loop().time(),
+        )
     except SearchUnavailable:
         return notes, SearchExplanation(
             "LLM search is unavailable. Showing vector matches."
@@ -162,22 +170,30 @@ async def home(
         if embedder is None:
             search_error = "Semantic search is not configured."
         else:
+            deadline = asyncio.get_running_loop().time() + SEARCH_TIMEOUT_SECONDS
             try:
-                embedding = await embedder.embed(query)
-            except EmbeddingError:
-                search_error = "Semantic search is unavailable."
-            else:
-                pool_limit = (
-                    max(result_limit, MAX_SEARCH_CANDIDATES)
-                    if search_client is not None
-                    else result_limit
-                )
-                notes = await db.search_similar(owner_id, embedding, limit=pool_limit)
-                if search_client is not None and notes:
-                    notes, explanation = await enhance_semantic_results(
-                        search_client, query, notes
+                async with asyncio.timeout_at(deadline):
+                    embedding = await embedder.embed(query)
+                    pool_limit = (
+                        max(result_limit, MAX_SEARCH_CANDIDATES)
+                        if search_client is not None
+                        else result_limit
                     )
-                notes = notes[:result_limit]
+                    notes = await db.search_similar(
+                        owner_id, embedding, limit=pool_limit
+                    )
+                    if search_client is not None and notes:
+                        notes, explanation = await enhance_semantic_results(
+                            search_client, query, notes, deadline
+                        )
+            except (EmbeddingError, TimeoutError):
+                if notes:
+                    explanation = SearchExplanation(
+                        "Search timed out. Showing vector matches."
+                    )
+                else:
+                    search_error = "Semantic search is unavailable."
+            notes = notes[:result_limit]
     else:
         notes = await db.list_notes(owner_id, query)
 

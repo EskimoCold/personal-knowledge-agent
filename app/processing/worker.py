@@ -13,7 +13,7 @@ from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
 from app.processing.processor import extract_text, process
 from app.processing.search_service import create_search_app
-from app.processing.summarizer import open_summarizer
+from app.processing.summarizer import open_models, summary_models
 from app.processing.webpage.fetcher import PageFetcher
 from app.storage.postgres import Postgres, open_postgres
 
@@ -126,13 +126,20 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
 
 @asynccontextmanager
 async def open_worker():
-    with open_summarizer() as summarizer:
+    with open_models() as get_model:
+        summarizer = summary_models(get_model)
+        reranker = os.getenv("SEARCH_RERANKER_MODEL_PATH", "").strip()
+        answer_model = os.getenv("SEARCH_ANSWER_MODEL_PATH", "").strip()
+        inference = LocalInference(
+            summarizer,
+            reranker=get_model(reranker) if reranker else None,
+            answer_model=get_model(answer_model) if answer_model else None,
+        )
         async with (
             open_embedder() as embedder,
             open_postgres() as db,
             PageFetcher.open() as fetcher,
         ):
-            inference = LocalInference(summarizer)
             try:
                 yield db, embedder, fetcher, inference
             finally:
