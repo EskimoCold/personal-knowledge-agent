@@ -404,6 +404,7 @@ class TestWeb:
             id=23,
             kind="image",
             value="Reference photo",
+            text=None,
             status="queued",
             summary=None,
             tags=[],
