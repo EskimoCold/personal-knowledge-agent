@@ -368,6 +368,47 @@ class TestPostgresIntegration:
             response = client.get("/", auth=("1", "first"), params={"q": "Сохранено"})
             assert f"/notes/{note.id}" in response.text
 
+    @pytest.mark.parametrize("caption", ["", "Photo from my trip"])
+    async def test_telegram_photo_replay_and_processing(self, monkeypatch, caption):
+        db = await self.start_database()
+        monkeypatch.setenv("LOCAL_EMBEDDINGS_URL", "http://embeddings/v1/embeddings")
+        image = BytesIO()
+        Image.new("RGB", (10, 10), "green").save(image, "PNG")
+        data = image.getvalue()
+
+        def respond(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=data)
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "photos/photo.png"}}
+            )
+
+        message = {
+            "message_id": 45,
+            "chat": {"id": 1, "type": "private"},
+            "from": {"id": 1},
+            "photo": [{"file_id": "file1", "width": 10, "height": 10}],
+        }
+        if caption:
+            message["caption"] = caption
+        async with httpx.AsyncClient(
+            base_url="https://telegram.test/botTEST/",
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for _ in range(2):
+                await handle_update(client, db, {1}, {"message": message})
+
+        [note] = await db.list_notes("1")
+        assert note.value == caption
+        assert await db.get_photo("1", note.id) == (data, "image/png")
+        assert await db.get_photo("2", note.id) is None
+        vector = Embedding("photos", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        assert await self.run_job(db, embedder)
+        assert embedder.embed.await_args.kwargs["image"] == data
+        [found] = await db.search_similar("1", vector)
+        assert found.id == note.id
+
     async def test_semantic_search_ranks_compatible_embeddings_for_the_owner(self):
         db = await self.start_database()
         query = "network perimeter"

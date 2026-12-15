@@ -30,3 +30,7 @@ EmbeddingGemma 2 selects CUDA when PyTorch can see a GPU. It uses the CPU when C
 docker compose -f compose.yaml -f compose.gpu.yaml --profile embeddings exec -T embeddings \
   python -c 'from urllib.request import urlopen; print(urlopen("http://127.0.0.1:8000/health").read().decode())'
 ```
+
+## Telegram photos
+
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` (comma-separated numeric IDs) and `LOCAL_EMBEDDINGS_URL`. Enable both the `telegram` and `embeddings` Compose profiles. Send a photo with or without a caption in a private chat. Sign in to the web app with the same numeric user ID. The bot saves the largest suitable photo size Telegram supplies and applies the same JPEG/PNG limits as web uploads.

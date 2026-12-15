@@ -105,6 +105,7 @@ services:
       <<: *database-env
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_ALLOWED_USER_IDS: ${TELEGRAM_ALLOWED_USER_IDS:-}
+      LOCAL_EMBEDDINGS_URL: ${LOCAL_EMBEDDINGS_URL:-}
       PKA_WEB_URL: ${PKA_WEB_URL:-}
     healthcheck:
       test: ["CMD", "python", "-c", "from app.intake.telegram import healthcheck; raise SystemExit(healthcheck())"]
