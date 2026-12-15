@@ -541,6 +541,70 @@ class TestPostgresIntegration:
             assert links["Keyword-only note"] in keyword_results.text
             assert "Similarity" not in keyword_results.text
 
+    async def test_audio_transcripts_from_web_and_telegram(self, monkeypatch):
+        from app.processing.exceptions import ProcessingError
+
+        db = await self.start_database()
+        monkeypatch.setenv("WHISPER_MODEL_PATH", "/models/test.bin")
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/audio",
+                auth=("1", "first"),
+                files={"audio": ("meeting.mp3", b"ID3meeting", "audio/mpeg")},
+                data={"caption": "Monday"},
+                headers={"X-PKA-Upload": "1"},
+            )
+        assert response.status_code == 201
+        voice = {
+            "message": {
+                "message_id": 88,
+                "chat": {"type": "private", "id": 2},
+                "from": {"id": 2},
+                "voice": {"file_id": "voice-message"},
+            }
+        }
+
+        def respond(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=b"OggSvoice")
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "voice/file.oga"}}
+            )
+
+        async with httpx.AsyncClient(
+            base_url="https://telegram.test/botTEST/",
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for _ in range(2):
+                await handle_update(client, db, {2}, voice)
+
+        transcript = AsyncMock(
+            side_effect={
+                b"ID3meeting": "Eucalyptus project deadline",
+                b"OggSvoice": "Cinnamon tea recipe",
+            }.__getitem__
+        )
+        monkeypatch.setattr("app.processing.worker.transcribe_audio", transcript)
+        vector = Embedding("audio", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        assert await self.run_job(db, embedder)
+        self.summarizer.summarize.side_effect = ProcessingError("Summary unavailable.")
+        assert await self.run_job(db, embedder)
+        assert not await self.run_job(db, embedder)
+        [meeting] = await db.list_notes("1", "eucalyptus")
+        assert meeting.id == response.json()["id"]
+        assert meeting.value == "Monday" and meeting.status == "ready"
+        assert not await db.list_notes("2", "eucalyptus")
+        [found] = await db.search_similar("1", vector)
+        assert found.id == meeting.id
+        [recording] = await db.list_notes("2", "cinnamon")
+        assert recording.status == "failed"
+        assert not await db.list_notes("1", "cinnamon")
+        with TestClient(web.app) as client:
+            page = client.get(f"/notes/{meeting.id}", auth=("1", "first"))
+            assert "Eucalyptus project deadline" in page.text
+            assert "Monday" in page.text
+
     async def test_concurrent_migrations_create_the_fresh_schema(self):
         await asyncio.gather(self.upgrade_database(), self.upgrade_database())
 
@@ -549,7 +613,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "003_note_images"
+                == "004_note_audio"
             )
             assert (
                 await conn.fetchval(

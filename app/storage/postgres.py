@@ -34,9 +34,10 @@ class Postgres:
         return await self._pool.fetchval(
             """
             INSERT INTO notes (
-                owner_id, kind, value, telegram_message_id, image_data, image_media_type
+                owner_id, kind, value, telegram_message_id, image_data, image_media_type,
+                audio_data
             )
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (owner_id, telegram_message_id)
             DO UPDATE SET telegram_message_id = EXCLUDED.telegram_message_id
             RETURNING id
@@ -47,6 +48,7 @@ class Postgres:
             telegram_message_id,
             note_input.image,
             note_input.image_media_type,
+            note_input.audio,
         )
 
     async def list_notes(self, owner_id: str, query: str = "") -> list[Note]:
@@ -109,7 +111,7 @@ class Postgres:
             FROM next_note
             WHERE notes.id = next_note.id
             RETURNING notes.id, notes.kind, notes.value, notes.claim_token,
-                      notes.image_data AS image
+                      notes.image_data AS image, notes.audio_data AS audio
             """,
             uuid4(),
         )

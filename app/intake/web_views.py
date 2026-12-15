@@ -9,7 +9,7 @@ from fastapi.responses import HTMLResponse
 from app.notes.models import Note
 
 NOTEBOOK_STYLE = Path(__file__).with_name("notebook.css").read_text(encoding="utf-8")
-NOTE_TYPES = {"text": "Text", "url": "Link", "image": "Photo"}
+NOTE_TYPES = {"text": "Text", "url": "Link", "image": "Photo", "audio": "Audio"}
 
 
 @dataclass(frozen=True)
@@ -54,7 +54,7 @@ HEADER = """
 INPUT_SWITCHER = """
 <div class="input-switcher" role="group" aria-label="What to save" hidden>
   <button type="button" aria-controls="text-form" aria-pressed="true">Text or link</button>
-  <button type="button" aria-controls="photo-form" aria-pressed="false">Photo</button>
+  {choices}
 </div>
 """
 
@@ -88,6 +88,23 @@ PHOTO_FORM = """
 </form>
 """
 
+AUDIO_FORM = """
+<form id="audio-form" data-note-form data-note-path="{root}/notes/" method="post"
+  action="{root}/api/audio" enctype="multipart/form-data">
+  <div class="photo-picker">
+    <label for="audio">Choose a recording</label>
+    <input id="audio" name="audio" type="file" accept=".mp3,.ogg,.oga,.opus,.wav,.m4a,.flac,.webm" aria-describedby="audio-hint" required>
+    <p id="audio-hint" class="hint">MP3, Ogg, WAV, M4A, FLAC or WebM · Up to 20 MiB and 10 minutes</p>
+  </div>
+  <label for="audio-caption">Caption (optional)</label>
+  <textarea id="audio-caption" name="caption" rows="2" maxlength="12000"></textarea>
+  <div class="form-actions">
+    <button type="submit">Save recording</button>
+    <p role="status"></p>
+  </div>
+</form>
+"""
+
 HOME_SCRIPT = """
 <script>
   const forms = document.querySelectorAll("[data-note-form]");
@@ -114,9 +131,9 @@ HOME_SCRIPT = """
       status.textContent = "Saving…";
       try {
         const data = new FormData(form);
-        const isPhoto = form.enctype === "multipart/form-data";
-        const headers = isPhoto ? { "X-PKA-Upload": "1" } : { "Content-Type": "application/json" };
-        const body = isPhoto ? data : JSON.stringify({ value: data.get("value") });
+        const isUpload = form.enctype === "multipart/form-data";
+        const headers = isUpload ? { "X-PKA-Upload": "1" } : { "Content-Type": "application/json" };
+        const body = isUpload ? data : JSON.stringify({ value: data.get("value") });
         const response = await fetch(form.action, { method: "POST", headers, body });
         const result = await response.json().catch(() => null);
         if (!response.ok) {
@@ -148,7 +165,7 @@ HOME_SCRIPT = """
 
 
 def note_preview(note: Note) -> str:
-    preview = note.summary or note.value or "Photo"
+    preview = note.summary or note.value or NOTE_TYPES[note.kind]
     return preview if len(preview) <= 160 else preview[:157] + "…"
 
 
@@ -177,6 +194,7 @@ def render_home(
     semantic_available: bool,
     semantic_selected: bool,
     photos_available: bool = False,
+    audio_available: bool = False,
     search_error: str | None = None,
     explanation: SearchExplanation | None = None,
     answers_available: bool = False,
@@ -257,6 +275,11 @@ def render_home(
         else "Try ‘a blue door’"
     )
     header = HEADER.format(root=root, shortcut='<a href="#find">Find a note ↓</a>')
+    choices = "".join(
+        f'<button type="button" aria-controls="{name}-form" aria-pressed="false">{name.title()}</button>'
+        for name, enabled in (("photo", photos_available), ("audio", audio_available))
+        if enabled
+    )
     return page(
         "Notes",
         f"""{header}
@@ -265,9 +288,10 @@ def render_home(
     <h1 id="keep">What do you want to keep?</h1>
     <p class="intro">Write a note, paste a link{", or add a photo" if photos_available else ""}.
       {"Find it later in your own words." if semantic_available else "Find it later by searching your notes."}</p>
-    {INPUT_SWITCHER if photos_available else ""}
+    {INPUT_SWITCHER.format(choices=choices) if choices else ""}
     {NOTE_FORM.format(root=root)}
     {PHOTO_FORM.format(root=root) if photos_available else ""}
+    {AUDIO_FORM.format(root=root) if audio_available else ""}
   </section>
   <section id="find" class="search" aria-labelledby="find-title">
     <h2 id="find-title">Find a note</h2>
@@ -292,7 +316,12 @@ def render_note(note: Note, *, root_path: str) -> HTMLResponse:
     root = quote(root_path.rstrip("/"))
     header = HEADER.format(root=root, shortcut=f'<a href="{root}/">All notes</a>')
     note_id = note.id
-    label = {"url": "Submitted link", "image": "Caption", "text": "Submitted text"}
+    label = {
+        "url": "Submitted link",
+        "image": "Caption",
+        "text": "Submitted text",
+        "audio": "Caption",
+    }
     fields = (
         (label[note.kind], note.value),
         ("Extracted text", note.text if note.kind != "image" else None),

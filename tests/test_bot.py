@@ -42,6 +42,32 @@ class TestBot:
         db.enqueue.assert_not_called()
         request.assert_not_called()
 
+    @pytest.mark.parametrize("kind", ["voice", "audio"])
+    async def test_recordings_require_configuration_and_allowlisted_sender(
+        self, monkeypatch, kind
+    ):
+        db = Mock(enqueue=AsyncMock(return_value=4))
+        update = message_update(10)
+        message = update["message"]
+        del message["text"]
+        message[kind] = {"file_id": "recording"}
+        message["caption"] = "Practice"
+        download = AsyncMock(return_value=b"OggSdata")
+        monkeypatch.setattr(telegram, "download_telegram_file", download)
+        monkeypatch.delenv("WHISPER_MODEL_PATH", raising=False)
+        with patch.object(telegram, "telegram_request"):
+            await telegram.handle_update(Mock(), db, {42}, update)
+            monkeypatch.setenv("WHISPER_MODEL_PATH", "/models/test.bin")
+            await telegram.handle_update(Mock(), db, {43}, update)
+            download.assert_not_awaited()
+            await telegram.handle_update(Mock(), db, {42}, update)
+        download.assert_awaited_once()
+        db.enqueue.assert_awaited_once_with(
+            "42",
+            telegram.NoteInput.from_audio("Practice", b"OggSdata"),
+            telegram_message_id=110,
+        )
+
     async def test_search_replies_with_encoded_web_link(self, monkeypatch):
         monkeypatch.setenv("PKA_WEB_URL", "https://notes.test/")
         update = message_update(10)

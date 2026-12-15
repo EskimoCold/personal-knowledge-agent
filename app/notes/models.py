@@ -3,7 +3,9 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-NoteKind = Literal["text", "url", "image"]
+from app.notes.audio import audio_format
+
+NoteKind = Literal["text", "url", "image", "audio"]
 
 
 def _note_text(value: str, *, required: bool = True) -> str:
@@ -24,6 +26,7 @@ class NoteInput:
     value: str
     image: bytes | None = None
     image_media_type: str | None = None
+    audio: bytes | None = None
 
     @classmethod
     def from_text(cls, value: str) -> "NoteInput":
@@ -45,6 +48,11 @@ class NoteInput:
     @classmethod
     def from_photo(cls, caption: str, image: bytes, media_type: str) -> "NoteInput":
         return cls("image", _note_text(caption, required=False), image, media_type)
+
+    @classmethod
+    def from_audio(cls, caption: str, audio: bytes) -> "NoteInput":
+        audio_format(audio)
+        return cls("audio", _note_text(caption, required=False), audio=audio)
 
 
 @dataclass(frozen=True)
@@ -74,6 +82,7 @@ class Job:
     value: str
     claim_token: UUID
     image: bytes | None = None
+    audio: bytes | None = None
 
 
 @dataclass(frozen=True)
