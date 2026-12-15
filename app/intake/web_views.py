@@ -293,9 +293,12 @@ def render_note(note: Note, *, root_path: str) -> HTMLResponse:
     header = HEADER.format(root=root, shortcut=f'<a href="{root}/">All notes</a>')
     note_id = note.id
     label = {"url": "Submitted link", "image": "Caption", "text": "Submitted text"}
+    extracted = note.text
+    if note.kind == "image" and extracted:
+        extracted = extracted.removeprefix(note.value).strip()
     fields = (
         (label[note.kind], note.value),
-        ("Extracted text", note.text if note.kind != "image" else None),
+        ("Extracted text", extracted),
         ("Summary", note.summary),
         ("Tags", ", ".join(note.tags)),
         ("Error", note.error),

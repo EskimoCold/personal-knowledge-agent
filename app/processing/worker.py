@@ -11,6 +11,7 @@ from app.notes.models import Job, NoteInput, ProcessedNote
 from app.processing.embeddings import Embedder, EmbeddingError, open_embedder
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
+from app.processing.photo_text import enrich_photo
 from app.processing.processor import extract_text, process
 from app.processing.search_service import create_search_app
 from app.processing.summarizer import open_summarizer
@@ -79,6 +80,8 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
         note = NoteInput(job.kind, job.value)
         async with asyncio.timeout(PROCESSING_TIMEOUT_SECONDS):
             text = await extract_text(note, fetcher)
+            if job.kind == "image" and job.image:
+                text = await enrich_photo(job.image, text)
         logger.info("source_extracted", source_characters=len(text))
         stage = "source_checkpoint"
         if not await db.renew_job(job, text=text):
@@ -90,7 +93,14 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
         if image and not text:
             result = ProcessedNote(text="", summary=None, tags=[])
         else:
-            result = await process(note, summarizer=summarizer, extracted_text=text)
+            try:
+                result = await process(note, summarizer=summarizer, extracted_text=text)
+            except ProcessingError:
+                if not image or text == job.value:
+                    raise
+                # Optional generated text must not cost the photo its visual index.
+                logger.warning("photo_summary_unavailable")
+                result = ProcessedNote(text=text, summary=None, tags=[])
         if embedder is not None:
             stage = "embedding"
             logger.info("embedding_started")

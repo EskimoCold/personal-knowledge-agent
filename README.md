@@ -6,6 +6,10 @@ University information security project. Save notes and links from a browser or 
 
 Copy `.env.example` to `.env`, configure `PKA_WEB_USERS`, and put the Qwen GGUF file named by `MODEL_PATH` in `./models`. Set `LOCAL_EMBEDDINGS_URL=http://embeddings:8000/v1/embeddings` and leave the other `EMBEDDINGS_*` settings empty.
 
+To index words in new photos, set `PHOTO_OCR_LANGUAGES=eng+rus` for local Tesseract. For descriptions, set `PHOTO_DESCRIPTION_URL` to a trusted Ollama endpoint reachable from the worker (for example `http://host.docker.internal:11434/api/generate`) and `PHOTO_DESCRIPTION_MODEL` to an installed vision model. The worker sends a re-encoded image without metadata to this endpoint. Leave both settings blank to disable descriptions. OCR and descriptions work independently, and both are off by default.
+
+The original photo and caption remain intact. Search includes up to 4,000 OCR characters and 1,000 description characters in the extracted text. Check the original image before relying on generated text.
+
 ```sh
 docker compose --profile embeddings up --build -d --wait embeddings
 docker compose --profile embeddings up --build -d

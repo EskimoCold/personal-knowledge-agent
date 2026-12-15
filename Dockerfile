@@ -21,6 +21,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
     && rm -rf /var/lib/apt/lists/*
 
 RUN uv sync --locked --no-dev --extra local-model
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus \
+    && rm -rf /var/lib/apt/lists/*
 COPY app ./app
 COPY alembic.ini ./
 COPY migrations ./migrations
