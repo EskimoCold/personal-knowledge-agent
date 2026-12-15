@@ -108,7 +108,7 @@ async def test_decode_m4a_with_trailing_index_and_reject_long_audio(
     assert audio.index(b"mdat") < audio.index(b"moov")
     wav_path = tmp_path / "audio.wav"
     await transcription._decode_audio(audio, audio_format(audio), wav_path)
-    transcription._check_duration(wav_path)
+    transcription._check_duration(wav_path, "mov")
     with wave.open(str(wav_path), "rb") as wav:
         assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (
             1,
@@ -123,7 +123,19 @@ async def test_decode_m4a_with_trailing_index_and_reject_long_audio(
     with wave.open(str(limited_path), "rb") as wav:
         assert wav.getnframes() == 32_000
     with pytest.raises(ProcessingError, match="minutes long"):
-        transcription._check_duration(limited_path)
+        transcription._check_duration(limited_path, "mov")
+
+
+def test_duration_padding_applies_only_to_lossy_frames(tmp_path, monkeypatch):
+    monkeypatch.setattr(transcription, "MAX_AUDIO_SECONDS", 1)
+    path = tmp_path / "padded.wav"
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, transcription.SAMPLE_RATE, 0, "NONE", ""))
+        wav.writeframes(bytes(2 * (transcription.SAMPLE_RATE + 122)))
+    for demuxer in ("mp3", "mov"):
+        transcription._check_duration(path, demuxer)
+    with pytest.raises(ProcessingError, match="minutes long"):
+        transcription._check_duration(path, "wav")
 
 
 async def test_cancel_during_launch_kills_and_reaps_child(monkeypatch):

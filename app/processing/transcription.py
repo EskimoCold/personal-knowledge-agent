@@ -31,7 +31,7 @@ async def transcribe_audio(audio: bytes) -> str:
             wav_path = Path(directory) / "audio.wav"
             output_path = Path(directory) / "transcript"
             await _decode_audio(audio, demuxer, wav_path)
-            _check_duration(wav_path)
+            _check_duration(wav_path, demuxer)
             await _run_command(
                 (
                     "whisper-cli",
@@ -41,6 +41,8 @@ async def transcribe_audio(audio: bytes) -> str:
                     str(wav_path),
                     "--language",
                     "auto",
+                    "--duration",
+                    str(MAX_AUDIO_SECONDS * 1000),
                     "--no-gpu",
                     "--output-txt",
                     "--output-file",
@@ -116,7 +118,7 @@ async def _decode_audio(audio: bytes, demuxer: str, wav_path: Path) -> None:
     )
 
 
-def _check_duration(wav_path: Path) -> None:
+def _check_duration(wav_path: Path, demuxer: str) -> None:
     try:
         with wave.open(str(wav_path), "rb") as wav:
             frames = wav.getnframes()
@@ -124,7 +126,10 @@ def _check_duration(wav_path: Path) -> None:
         raise ProcessingError("Could not decode this audio.") from None
     if not frames:
         raise ProcessingError("This audio has no samples.")
-    if frames > MAX_AUDIO_SECONDS * SAMPLE_RATE:
+    # MP3 and AAC may include a partial final codec frame. Allow 50 ms for
+    # padding while still limiting recognition to the configured duration.
+    padding = SAMPLE_RATE // 20 if demuxer in {"mp3", "mov"} else 0
+    if frames > MAX_AUDIO_SECONDS * SAMPLE_RATE + padding:
         raise ProcessingError("Upload audio up to 10 minutes long.")
 
 
