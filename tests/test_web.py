@@ -245,6 +245,84 @@ class TestWeb:
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
             assert client.get("/notes/23", auth=("202", "second")).status_code == 404
 
+    def test_manage_routes_require_owner_json_and_delete_confirmation(self):
+        self.db.edit_note = AsyncMock(return_value=True)
+        self.db.change_tag = AsyncMock(return_value=True)
+        self.db.delete_note = AsyncMock(return_value=True)
+        path = "/api/notes/23"
+        with TestClient(web.app) as client:
+            for method, suffix, payload, mutation in [
+                ("PATCH", "", {"value": "changed"}, self.db.edit_note),
+                (
+                    "POST",
+                    "/tags",
+                    {"action": "add", "tag": "Later"},
+                    self.db.change_tag,
+                ),
+                ("DELETE", "", {"confirmed": True}, self.db.delete_note),
+            ]:
+                assert (
+                    client.request(method, path + suffix, json=payload).status_code
+                    == 401
+                )
+                assert client.request(
+                    method,
+                    path + suffix,
+                    auth=self.auth,
+                    headers={"Content-Type": "text/plain"},
+                    content="{}",
+                ).status_code in {415, 422}
+                mutation.assert_not_awaited()
+                assert (
+                    client.request(
+                        method, path + suffix, auth=self.auth, json=payload
+                    ).status_code
+                    == 204
+                )
+                assert mutation.await_args.args[:2] == ("101", 23)
+                mutation.return_value = False
+                assert (
+                    client.request(
+                        method, path + suffix, auth=("202", "second"), json=payload
+                    ).status_code
+                    == 404
+                )
+
+            self.db.delete_note.reset_mock()
+            for payload in [
+                {},
+                {"confirmed": False},
+                {"confirmed": "true"},
+                {"confirmed": 1},
+            ]:
+                assert (
+                    client.request(
+                        "DELETE", path, auth=self.auth, json=payload
+                    ).status_code
+                    == 422
+                )
+            self.db.delete_note.assert_not_awaited()
+
+    def test_manage_controls_preserve_mount_path_and_escape_values(self):
+        self.db.get_note.return_value = Note(
+            23,
+            "image",
+            "</textarea>",
+            "queued",
+            None,
+            None,
+            [],
+            None,
+            custom_tags=['"early" <draft>'],
+        )
+        with TestClient(web.app, root_path="/journal") as client:
+            detail = client.get("/journal/notes/23", auth=self.auth).text
+        assert 'action="/journal/api/notes/23"' in detail
+        assert 'action="/journal/api/notes/23/tags"' in detail
+        assert 'data-home="/journal/"' in detail
+        assert "&lt;/textarea&gt;" in detail
+        assert "&quot;early&quot; &lt;draft&gt;" in detail
+
     def test_only_json_creates_notes_for_authenticated_owner(self):
         with TestClient(web.app) as client:
             response = client.post(

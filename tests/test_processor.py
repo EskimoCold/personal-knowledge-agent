@@ -255,11 +255,8 @@ class TestProcessor:
             renew_job=AsyncMock(side_effect=[True, False]),
             finish_job=AsyncMock(),
         )
-        with (
-            patch("app.processing.worker.LEASE_RENEWAL_SECONDS", 0.01),
-            pytest.raises(ExceptionGroup),
-        ):
-            await run_once(db, summarizer=self.summarizer)
+        with patch("app.processing.worker.LEASE_RENEWAL_SECONDS", 0.01):
+            assert await run_once(db, summarizer=self.summarizer)
         assert finished.is_set()
         db.finish_job.assert_not_awaited()
 

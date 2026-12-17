@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, StrictBool, TypeAdapter, ValidationError
 from python_multipart.exceptions import MultipartParseError
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
@@ -27,7 +27,7 @@ from app.processing.exceptions import SearchUnavailable
 from app.processing.search import SearchCandidate, SearchRequest
 from app.processing.search_client import SearchClient, open_search_client
 from app.processing.search_config import MAX_SEARCH_CANDIDATES, MAX_SOURCE_CHARS
-from app.storage.postgres import open_postgres
+from app.storage.postgres import URLConflict, open_postgres
 
 
 @asynccontextmanager
@@ -75,6 +75,7 @@ async def require_owner(
 
 
 Owner = Annotated[str, Depends(require_owner)]
+NoteId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 search_limit = TypeAdapter(Annotated[int, Field(ge=1, le=50)])
 
 
@@ -239,7 +240,7 @@ async def home(
 @app.get("/notes/{note_id}", response_class=HTMLResponse)
 async def detail(
     request: Request,
-    note_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    note_id: NoteId,
     owner_id: Owner,
     tz: Annotated[str | None, Query(max_length=128)] = None,
 ) -> HTMLResponse:
@@ -256,7 +257,7 @@ async def detail(
 @app.get("/notes/{note_id}/photo")
 async def photo(
     request: Request,
-    note_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
+    note_id: NoteId,
     owner_id: Owner,
 ) -> Response:
     saved = await request.state.db.get_photo(owner_id, note_id)
@@ -285,6 +286,56 @@ async def require_json(request: Request) -> None:
 
 class NoteSubmission(BaseModel):
     value: str
+
+
+class TagChange(BaseModel):
+    tag: str
+    action: Literal["add", "remove"]
+
+
+class DeleteConfirmation(BaseModel):
+    confirmed: StrictBool
+
+
+def mutation_response(found: bool) -> Response:
+    if not found:
+        raise HTTPException(404, "Note not found")
+    return Response(status_code=204)
+
+
+@app.patch("/api/notes/{note_id}", dependencies=[Depends(require_json)])
+async def edit_note(
+    request: Request, note_id: NoteId, payload: NoteSubmission, owner_id: Owner
+) -> Response:
+    try:
+        found = await request.state.db.edit_note(owner_id, note_id, payload.value)
+    except URLConflict as exc:
+        raise HTTPException(409, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return mutation_response(found)
+
+
+@app.post("/api/notes/{note_id}/tags", dependencies=[Depends(require_json)])
+async def change_tag(
+    request: Request, note_id: NoteId, payload: TagChange, owner_id: Owner
+) -> Response:
+    try:
+        found = await request.state.db.change_tag(
+            owner_id, note_id, payload.tag, payload.action
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return mutation_response(found)
+
+
+@app.delete("/api/notes/{note_id}", dependencies=[Depends(require_json)])
+async def delete_note(
+    request: Request, note_id: NoteId, payload: DeleteConfirmation, owner_id: Owner
+) -> Response:
+    if not payload.confirmed:
+        raise HTTPException(422, "Confirm permanent deletion.")
+    return mutation_response(await request.state.db.delete_note(owner_id, note_id))
 
 
 @app.post("/api/notes", status_code=201, dependencies=[Depends(require_json)])

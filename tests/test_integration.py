@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw
 
 from app.intake import web
 from app.intake.telegram import handle_update
-from app.notes.models import Embedding, Job, NoteInput
+from app.notes.models import Embedding, Job, NoteInput, ProcessedNote
 from app.processing.embeddings import EMBEDDINGGEMMA_MODEL, open_embedder
 from app.processing.model_config import ModelConfig
 from app.processing.processor import process
@@ -28,7 +28,7 @@ from app.processing.webpage.config import WebpageConfig
 from app.processing.webpage.fetcher import PageFetcher
 from app.processing.webpage.models import ExtractionResult
 from app.processing.worker import run_once
-from app.storage.postgres import Postgres, open_postgres
+from app.storage.postgres import Postgres, URLConflict, open_postgres
 
 
 @asynccontextmanager
@@ -353,6 +353,178 @@ class TestPostgresIntegration:
         assert [n.id for n in await db.list_notes("1", "STARGAZER")] == [note_id]
         assert await db.list_notes("2", "STARGAZER") == []
 
+    async def test_manage_processing_photo_and_custom_tags(self):
+        db = await self.start_database()
+        note_id = await db.enqueue(
+            "1", NoteInput.from_photo("Original", b"photo", "image/png")
+        )
+        path = f"/api/notes/{note_id}"
+        owner = ("1", "first")
+        other = ("2", "second")
+        old = await db.claim_job()
+        assert await db.renew_job(old, text="old progress")
+        with TestClient(web.app) as client:
+            for method, suffix, payload in [
+                ("PATCH", "", {"value": ""}),
+                ("POST", "/tags", {"action": "add", "tag": "private"}),
+                ("DELETE", "", {"confirmed": True}),
+            ]:
+                assert (
+                    client.request(
+                        method, path + suffix, auth=other, json=payload
+                    ).status_code
+                    == 404
+                )
+            assert (
+                client.post(
+                    path + "/tags", auth=owner, json={"tag": "My tag ", "action": "add"}
+                ).status_code
+                == 204
+            )
+            assert (await db.list_notes("1", "MY TAG"))[0].custom_tags == ["My tag"]
+            assert await db.list_notes("2", "MY TAG") == []
+            assert (
+                client.patch(path, auth=owner, json={"value": "Original "}).status_code
+                == 204
+            )
+            assert await db.renew_job(old)
+            assert client.patch(path, auth=owner, json={"value": ""}).status_code == 204
+            edited = await db.get_note("1", note_id)
+            assert (edited.value, edited.text, edited.status) == ("", None, "queued")
+            assert await db.get_photo("1", note_id) == (b"photo", "image/png")
+            assert not await db.renew_job(old, text="old progress")
+            assert not await db.finish_job(old, None, error="stale")
+            replacement = await db.claim_job()
+            assert replacement.image == old.image and replacement.value == ""
+            vector = Embedding("model", [0.0, 1.0])
+            assert await db.finish_job(
+                replacement, ProcessedNote("", None, []), embedding=vector
+            )
+            assert (await db.search_similar("1", vector))[0].custom_tags == ["My tag"]
+            assert (
+                client.post(
+                    path + "/tags",
+                    auth=owner,
+                    json={"tag": "My tag", "action": "remove"},
+                ).status_code
+                == 204
+            )
+            assert await db.list_notes("1", "my tag") == []
+            assert (await db.search_similar("1", vector))[0].status == "ready"
+            assert (
+                client.patch(
+                    path, auth=owner, json={"value": "new caption"}
+                ).status_code
+                == 204
+            )
+            pending = await db.claim_job()
+            assert (
+                client.request(
+                    "DELETE", path, auth=owner, json={"confirmed": True}
+                ).status_code
+                == 204
+            )
+            assert not await db.finish_job(pending, None, error="late")
+            assert await db.get_photo("1", note_id) is None
+            assert await db.list_notes("1") == []
+
+    async def test_edit_clears_derived_fields_and_url_collisions_preserve_both_notes(
+        self,
+    ):
+        db = await self.start_database()
+        old = "https://example.test/old"
+        existing = "https://example.test/existing"
+        new = "https://example.test/new"
+        note_id = await db.enqueue("1", NoteInput.from_text(old))
+        second = await db.enqueue("1", NoteInput.from_text(existing))
+        await db.enqueue("2", NoteInput.from_text(new))
+        vector = Embedding("model", [1.0, 0.0])
+        claim = await db.claim_job()
+        assert await db.renew_job(claim, text="Old source", page_title="Old title")
+        assert await db.finish_job(
+            claim,
+            ProcessedNote("Old source", "Old summary", ["model-tag"]),
+            error="Old warning",
+            embedding=vector,
+        )
+        before = await db.get_note("1", note_id)
+        with TestClient(web.app) as client:
+
+            def edit(value):
+                return client.patch(
+                    f"/api/notes/{note_id}", auth=("1", "first"), json={"value": value}
+                )
+
+            assert edit("invalid").status_code == 422
+            assert edit(existing).status_code == 409
+            assert edit(old).status_code == 204
+            assert (await db.get_note("1", second)).value == existing
+            assert await db.get_note("1", note_id) == before
+            assert [n.id for n in await db.search_similar("1", vector)] == [note_id]
+            assert edit(new).status_code == 204
+        after = await db.get_note("1", note_id)
+        assert after.value == new and after.status == "queued"
+        assert after.saved_at == before.saved_at and after.tags == []
+        assert after.text is after.summary is after.page_title is after.error is None
+        assert await db.list_notes("1", "Old") == []
+        async with connection(self.dsn) as conn:
+            assert await conn.fetchval(
+                "SELECT embedding IS NULL AND embedding_model IS NULL FROM notes WHERE id=$1",
+                note_id,
+            )
+
+    async def test_edited_text_is_reprocessed_with_new_generated_tags_and_vector(self):
+        db = await self.start_database()
+        note_id = await db.enqueue("1", NoteInput.from_text("Old text"))
+        self.summarizer.summarize.side_effect = lambda text: (
+            text.upper(),
+            [text.lower()],
+        )
+        embedder = AsyncMock()
+        embedder.embed.side_effect = [
+            Embedding("old", [1.0, 0.0]),
+            Embedding("new", [0.0, 1.0]),
+        ]
+        assert await self.run_job(db, embedder)
+        assert await db.change_tag("1", note_id, "Manual", "add")
+        assert await db.edit_note("1", note_id, "Updated text")
+        assert await self.run_job(db, embedder)
+        assert not await self.run_job(db, embedder)
+        embedder.embed.assert_awaited_with("UPDATED TEXT", document=True)
+        (note,) = await db.search_similar("1", Embedding("new", [0.0, 1.0]))
+        assert note.summary == "UPDATED TEXT" and note.tags == ["updated text"]
+        assert note.custom_tags == ["Manual"]
+        assert await db.list_notes("1", "Old text") == []
+
+    async def test_concurrent_tag_edits_and_url_saves(self):
+        db = await self.start_database()
+        text_id = await db.enqueue("1", NoteInput.from_text("source"))
+        assert await db.edit_note("1", text_id, " https://text.test ")
+        assert (await db.get_note("1", text_id)).kind == "text"
+        await asyncio.gather(
+            *(db.change_tag("1", text_id, tag, "add") for tag in ["one", "two", "one"])
+        )
+        assert sorted((await db.get_note("1", text_id)).custom_tags) == ["one", "two"]
+        await asyncio.gather(
+            db.change_tag("1", text_id, "one", "remove"),
+            db.change_tag("1", text_id, "three", "add"),
+        )
+        assert sorted((await db.get_note("1", text_id)).custom_tags) == ["three", "two"]
+
+        original = await db.enqueue("1", NoteInput.from_text("https://old.test"))
+        target = NoteInput.from_text("https://new.test")
+        edit, save = await asyncio.gather(
+            db.edit_note("1", original, target.value),
+            db.enqueue("1", target),
+            return_exceptions=True,
+        )
+        assert [n.id for n in await db.list_notes("1", target.value)] == [save]
+        if save == original:
+            assert edit is True
+        else:
+            assert isinstance(edit, URLConflict)
+            assert (await db.get_note("1", original)).value == "https://old.test"
+
     async def test_migration_preserves_unknown_dates(self):
         await self.upgrade_database("003_note_images")
         async with connection(self.dsn) as conn:
@@ -362,6 +534,7 @@ class TestPostgresIntegration:
         db = await self.start_database()
         (legacy,) = await db.list_notes("1")
         assert legacy.page_title is None and legacy.saved_at is None
+        assert legacy.custom_tags == []
         for item in (
             NoteInput.from_text("new"),
             NoteInput.from_text("https://garden.test"),
@@ -690,7 +863,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "004_note_metadata"
+                == "005_custom_tags"
             )
             assert (
                 await conn.fetchval(

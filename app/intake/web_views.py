@@ -403,6 +403,39 @@ def render_home(
     )
 
 
+DETAIL_SCRIPT = """
+<script>
+  for (const form of document.querySelectorAll("[data-method]")) {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const method = form.dataset.method;
+      if (method === "DELETE" && !window.confirm("Permanently delete this note?")) return;
+      const body = method === "DELETE" ? {confirmed: true} : Object.fromEntries(new FormData(form));
+      const button = form.querySelector("button");
+      const status = form.querySelector("[role=status]");
+      button.disabled = true;
+      status.textContent = "Saving…";
+      try {
+        const response = await fetch(form.getAttribute("action"), {
+          method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+        });
+        if (response.ok) {
+          if (method === "DELETE") location.assign(form.dataset.home);
+          else location.reload();
+          return;
+        }
+        const result = await response.json();
+        status.textContent = typeof result.detail === "string" ? result.detail : "Check the form and try again.";
+      } catch {
+        status.textContent = "Connection interrupted. Refresh to check the note.";
+      }
+      button.disabled = false;
+    });
+  }
+</script>
+"""
+
+
 def render_note(
     note: Note, *, root_path: str, zone: ZoneInfo | None = None
 ) -> HTMLResponse:
@@ -434,6 +467,17 @@ def render_note(
         if note.kind == "image"
         else ""
     )
+    action = f"{root}/api/notes/{note_id}"
+    tag_list = "".join(
+        f'''<li><form method="post" action="{action}/tags" data-method="POST">
+          <input type="hidden" name="action" value="remove">
+          <input type="hidden" name="tag" value="{escape(tag)}">
+          <span>{escape(tag)}</span>
+          <button type="submit" aria-label="Remove {escape(tag)}">Remove</button>
+          <span role="status"></span>
+        </form></li>'''
+        for tag in note.custom_tags
+    )
     return page(
         f"Note {note_id}",
         f"""{header}
@@ -442,5 +486,24 @@ def render_note(
   <p class="note-meta">{NOTE_TYPES[note.kind]} · <strong>{escape(note.status.capitalize())}</strong>{saved_date(note, zone)}{refresh}</p>
   {image}
   {sections}
-</main>{DATE_SCRIPT}""",
+  <details class="edit-note">
+    <summary>Edit note</summary>
+    <form method="post" action="{action}" data-method="PATCH">
+      <label for="edit-value">{label[note.kind]}</label>
+      <textarea id="edit-value" name="value" rows="4" {"" if note.kind == "image" else "required"}>{escape(note.value)}</textarea>
+      <div class="form-actions"><button type="submit">Save changes</button><span role="status"></span></div>
+    </form>
+  </details>
+  <h2>Custom tags</h2>
+  {f'<ul class="custom-tags">{tag_list}</ul>' if tag_list else ""}
+  <form method="post" action="{action}/tags" data-method="POST">
+    <input type="hidden" name="action" value="add">
+    <label for="custom-tag">New tag</label>
+    <div class="search-row"><input id="custom-tag" name="tag" required maxlength="200"><button type="submit">Add</button></div>
+    <p role="status"></p>
+  </form>
+  <form class="delete-note" method="post" action="{action}" data-method="DELETE" data-home="{root}/">
+    <button type="submit">Delete note</button><p role="status"></p>
+  </form>
+</main>{DATE_SCRIPT}{DETAIL_SCRIPT}""",
     )

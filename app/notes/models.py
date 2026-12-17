@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
@@ -7,11 +7,13 @@ from uuid import UUID
 NoteKind = Literal["text", "url", "image"]
 
 
-def _note_text(value: str, *, required: bool = True) -> str:
+def _note_text(value: str, *, required: bool = True, max_length: int = 12_000) -> str:
     value = value.strip()
-    if (required and not value) or len(value) > 12_000 or "\0" in value:
+    if (required and not value) or len(value) > max_length or "\0" in value:
         minimum = 1 if required else 0
-        raise ValueError(f"Enter {minimum}–12,000 characters without NUL bytes.")
+        raise ValueError(
+            f"Enter {minimum}–{max_length:,} characters without NUL bytes."
+        )
     try:
         value.encode("utf-8")
     except UnicodeEncodeError:
@@ -60,6 +62,19 @@ class NoteInput:
         return cls("image", _note_text(caption, required=False), image, media_type)
 
 
+def validated_edit_value(kind: NoteKind, value: str) -> str:
+    if kind == "url":
+        link = NoteInput.from_text(value)
+        if link.kind != "url":
+            raise ValueError("Enter a valid HTTP or HTTPS URL.")
+        return link.value
+    return _note_text(value, required=kind != "image")
+
+
+def custom_tag(value: str) -> str:
+    return _note_text(value, max_length=200)
+
+
 @dataclass(frozen=True)
 class ProcessedNote:
     text: str
@@ -80,6 +95,7 @@ class Note:
     cosine_distance: float | None = None
     page_title: str | None = None
     saved_at: datetime | None = None
+    custom_tags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

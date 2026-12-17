@@ -143,3 +143,11 @@ button:disabled { opacity: .65; cursor: wait; }
 @media (pointer: coarse) {
   button, input, select { min-height: 2.75rem; }
 }
+
+.edit-note, .delete-note { margin-top: 1.5rem; }
+.edit-note summary { width: fit-content; color: var(--accent); cursor: pointer; }
+.edit-note form { margin-top: .5rem; }
+.custom-tags { padding: 0; list-style: none; }
+.custom-tags form { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-block: .375rem; }
+.custom-tags span { overflow-wrap: anywhere; }
+.custom-tags button, .delete-note button { background: transparent; color: var(--accent); }
