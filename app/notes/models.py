@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -18,6 +19,16 @@ def _note_text(value: str, *, required: bool = True) -> str:
     return value
 
 
+def usable_title(value: object) -> str | None:
+    if not isinstance(value, str) or "\0" in value:
+        return None
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    return value.strip() or None
+
+
 @dataclass(frozen=True)
 class NoteInput:
     kind: NoteKind
@@ -34,6 +45,8 @@ class NoteInput:
         ):
             try:
                 url = urlsplit(value)
+                if url.port == 0:
+                    raise ValueError
             except ValueError:
                 raise ValueError("Enter a valid HTTP or HTTPS URL.") from None
             if not url.hostname or url.username is not None:
@@ -65,6 +78,8 @@ class Note:
     tags: list[str]
     error: str | None
     cosine_distance: float | None = None
+    page_title: str | None = None
+    saved_at: datetime | None = None
 
 
 @dataclass(frozen=True)

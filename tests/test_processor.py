@@ -62,7 +62,7 @@ class TestProcessor:
     async def test_url_summarizes_extracted_text(self):
         text = "Readable article. " * 30
         fetcher = SimpleNamespace(
-            fetch=AsyncMock(return_value=SimpleNamespace(text=text))
+            fetch=AsyncMock(return_value=SimpleNamespace(text=text, title=None))
         )
         result = await process(
             NoteInput("url", "https://article.test/"), fetcher, self.summarizer
@@ -92,6 +92,9 @@ class TestProcessor:
         embedding = Embedding("test", [1.0])
         embedder = SimpleNamespace(embed=AsyncMock(return_value=embedding))
         assert await run_once(db, embedder, fetcher, LocalInference(self.summarizer))
+        db.renew_job.assert_any_await(
+            job, text="Article body", page_title="Article title"
+        )
         finish = db.finish_job.await_args
         assert finish.args[1].text == "Article body"
         assert finish.kwargs["embedding"] == embedding
@@ -125,7 +128,7 @@ class TestProcessor:
     async def test_processing_deadline_fails_slow_extraction_and_worker_continues(self):
         async def slow_fetch(_):
             await asyncio.sleep(0.05)
-            return SimpleNamespace(text="Article")
+            return SimpleNamespace(text="Article", title=None)
 
         job = SimpleNamespace(id=1, kind="url", value="https://article.test/")
         later = SimpleNamespace(id=2, kind="text", value="Later note")
@@ -154,7 +157,7 @@ class TestProcessor:
             claim_job=AsyncMock(return_value=job), finish_job=AsyncMock()
         )
         fetcher = SimpleNamespace(
-            fetch=AsyncMock(return_value=SimpleNamespace(text="Article"))
+            fetch=AsyncMock(return_value=SimpleNamespace(text="Article", title=None))
         )
         embedder = SimpleNamespace(embed=slow_embed)
         with patch(
@@ -173,14 +176,18 @@ class TestProcessor:
             claim_job=AsyncMock(side_effect=[failed, later]), finish_job=AsyncMock()
         )
         fetcher = SimpleNamespace(
-            fetch=AsyncMock(return_value=SimpleNamespace(text="Full source"))
+            fetch=AsyncMock(
+                return_value=SimpleNamespace(text="Full source", title=None)
+            )
         )
         self.summarizer.summarize.side_effect = [
             ProcessingError("Local model generation failed."),
             ("A summary.", []),
         ]
         assert await self.run_job(db, fetcher=fetcher)
-        db.renew_job.assert_awaited_once_with(failed, text="Full source")
+        db.renew_job.assert_awaited_once_with(
+            failed, text="Full source", page_title=None
+        )
         assert db.finish_job.await_args.args == (failed, None)
         assert "model" in db.finish_job.await_args.kwargs["error"]
         assert await self.run_job(db, fetcher=fetcher)

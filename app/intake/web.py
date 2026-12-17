@@ -4,7 +4,9 @@ import re
 import secrets
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request
 from fastapi.responses import HTMLResponse, Response
@@ -16,6 +18,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
+from app.intake.bookmarks import MAX_BOOKMARK_BYTES, BookmarkLimitError, parse_bookmarks
 from app.intake.web_views import SearchExplanation, render_home, render_note
 from app.notes.images import MAX_IMAGE_BYTES, decode_photo
 from app.notes.models import Note, NoteInput
@@ -133,6 +136,33 @@ async def enhance_semantic_results(
     )
 
 
+def notebook_zone(tz: str | None) -> ZoneInfo:
+    try:
+        return ZoneInfo("UTC" if tz is None else tz)
+    except (ValueError, ZoneInfoNotFoundError, UnicodeError):
+        raise HTTPException(422, "Choose a valid timezone.") from None
+
+
+def date_bounds(start: str, through: str, zone: ZoneInfo) -> dict[str, datetime]:
+    def midnight(raw: str, *, next_day: bool = False) -> datetime:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw):
+            raise ValueError
+        day = date.fromisoformat(raw) + timedelta(days=int(next_day))
+        return datetime.combine(day, time.min, zone).astimezone(UTC)
+
+    if start and through and start > through:
+        raise HTTPException(422, "From must be on or before Through.")
+    try:
+        bounds = {}
+        if start:
+            bounds["saved_from"] = midnight(start)
+        if through:
+            bounds["saved_before"] = midnight(through, next_day=True)
+        return bounds
+    except (ValueError, OverflowError):
+        raise HTTPException(422, "Choose a valid calendar date.") from None
+
+
 @app.get("/", response_class=HTMLResponse)
 async def home(
     request: Request,
@@ -140,6 +170,9 @@ async def home(
     q: Annotated[str, Query(max_length=200)] = "",
     mode: Literal["keyword", "semantic"] | None = None,
     k: str = "20",
+    start: Annotated[str, Query(alias="from")] = "",
+    through: str = "",
+    tz: Annotated[str | None, Query(max_length=128)] = None,
 ) -> HTMLResponse:
     if "\0" in q:
         raise HTTPException(422, "Search terms cannot contain NUL bytes.")
@@ -151,6 +184,8 @@ async def home(
             raise HTTPException(422, "Choose a result count from 1 to 50.") from None
         result_limit = 20
 
+    zone = notebook_zone(tz)
+    bounds = date_bounds(start, through, zone)
     query = q.strip()
     db = request.state.db
     embedder = request.state.embedder
@@ -172,20 +207,25 @@ async def home(
                     if search_client is not None
                     else result_limit
                 )
-                notes = await db.search_similar(owner_id, embedding, limit=pool_limit)
+                notes = await db.search_similar(
+                    owner_id, embedding, limit=pool_limit, **bounds
+                )
                 if search_client is not None and notes:
                     notes, explanation = await enhance_semantic_results(
                         search_client, query, notes
                     )
                 notes = notes[:result_limit]
     else:
-        notes = await db.list_notes(owner_id, query)
+        notes = await db.list_notes(owner_id, query, **bounds)
 
     return render_home(
         notes,
         q,
         root_path=request.scope.get("root_path", ""),
         result_limit=result_limit,
+        start=start,
+        through=through,
+        zone=zone if tz is not None or bounds else None,
         semantic_available=embedder is not None,
         semantic_selected=mode == "semantic"
         or (mode is None and not query and embedder is not None),
@@ -201,11 +241,16 @@ async def detail(
     request: Request,
     note_id: Annotated[int, Path(gt=0, le=2**63 - 1)],
     owner_id: Owner,
+    tz: Annotated[str | None, Query(max_length=128)] = None,
 ) -> HTMLResponse:
     note = await request.state.db.get_note(owner_id, note_id)
     if note is None:
         raise HTTPException(404, "Note not found")
-    return render_note(note, root_path=request.scope.get("root_path", ""))
+    return render_note(
+        note,
+        root_path=request.scope.get("root_path", ""),
+        zone=notebook_zone(tz) if tz is not None else None,
+    )
 
 
 @app.get("/notes/{note_id}/photo")
@@ -319,3 +364,29 @@ async def create_photo(request: Request, owner_id: Owner) -> dict[str, int]:
     finally:
         await form.close()
     return {"id": await request.state.db.enqueue(owner_id, note_input)}
+
+
+@app.post("/api/bookmarks")
+async def import_bookmarks(request: Request, owner_id: Owner) -> dict[str, int]:
+    if request.headers.get("x-pka-upload") != "1":
+        raise HTTPException(403, "Missing bookmark upload header.")
+    if (
+        request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/octet-stream"
+    ):
+        raise HTTPException(415, "Send a browser bookmark file.")
+    data = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_BOOKMARK_BYTES:
+                raise BookmarkLimitError("Import a bookmark file up to 8 MiB.")
+            data.extend(chunk)
+        entries, skipped = await run_in_threadpool(parse_bookmarks, data)
+    except ClientDisconnect:
+        raise HTTPException(422, "Bookmark upload was interrupted.") from None
+    except BookmarkLimitError as exc:
+        raise HTTPException(413, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    added, existing = await request.state.db.import_bookmarks(owner_id, entries)
+    return {"added": added, "already_saved": existing, "skipped": skipped}

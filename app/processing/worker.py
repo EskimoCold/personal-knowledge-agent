@@ -11,7 +11,7 @@ from app.notes.models import Job, NoteInput, ProcessedNote
 from app.processing.embeddings import Embedder, EmbeddingError, open_embedder
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
-from app.processing.processor import extract_text, process
+from app.processing.processor import extract_source, process
 from app.processing.search_service import create_search_app
 from app.processing.summarizer import open_summarizer
 from app.processing.webpage.fetcher import PageFetcher
@@ -78,10 +78,10 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
         logger.info("source_extraction_started")
         note = NoteInput(job.kind, job.value)
         async with asyncio.timeout(PROCESSING_TIMEOUT_SECONDS):
-            text = await extract_text(note, fetcher)
+            text, title = await extract_source(note, fetcher)
         logger.info("source_extracted", source_characters=len(text))
         stage = "source_checkpoint"
-        if not await db.renew_job(job, text=text):
+        if not await db.renew_job(job, text=text, page_title=title):
             raise RuntimeError("The worker lost its job claim.")
         stage = "generation"
         image = job.image if job.kind == "image" else None

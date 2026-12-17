@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -158,13 +159,13 @@ class TestPostgresIntegration:
         await self.upgrade_database()
         return await self.stack.enter_async_context(open_postgres(self.dsn))
 
-    async def upgrade_database(self):
+    async def upgrade_database(self, revision="head"):
         migration = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "alembic",
             "upgrade",
-            "head",
+            revision,
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, DATABASE_URL=self.dsn),
             stdout=asyncio.subprocess.PIPE,
@@ -328,18 +329,74 @@ class TestPostgresIntegration:
         db = await self.start_database()
         note_id = await db.enqueue("1", NoteInput("url", "https://article.test/garden"))
         original = await db.claim_job()
-        assert await db.renew_job(original, text="Extracted source")
+        assert await db.renew_job(
+            original, text="Extracted source", page_title="Stargazer"
+        )
+        assert await db.renew_job(original)
+        assert (await db.get_note("1", note_id)).page_title == "Stargazer"
         assert (await db.get_note("1", note_id)).text == "Extracted source"
         async with connection(self.dsn) as conn:
             await conn.execute(
                 "UPDATE notes SET lease_until = now() WHERE id = $1", note_id
             )
-        assert not await db.renew_job(original, text="Stale source")
+        assert not await db.renew_job(
+            original, text="Stale source", page_title="Overwrite"
+        )
         replacement = await db.claim_job()
         assert not await db.renew_job(original)
         assert not await db.finish_job(original, None, error="stale")
         assert await db.finish_job(replacement, None, error="model failed")
         assert (await db.get_note("1", note_id)).text == "Extracted source"
+
+        note = await db.get_note("1", note_id)
+        assert note.page_title == "Stargazer"
+        assert [n.id for n in await db.list_notes("1", "STARGAZER")] == [note_id]
+        assert await db.list_notes("2", "STARGAZER") == []
+
+    async def test_migration_preserves_unknown_dates(self):
+        await self.upgrade_database("003_note_images")
+        async with connection(self.dsn) as conn:
+            await conn.execute(
+                "INSERT INTO notes(owner_id,kind,value) VALUES ('1','url','legacy')"
+            )
+        db = await self.start_database()
+        (legacy,) = await db.list_notes("1")
+        assert legacy.page_title is None and legacy.saved_at is None
+        for item in (
+            NoteInput.from_text("new"),
+            NoteInput.from_text("https://garden.test"),
+            NoteInput.from_photo("", b"bytes", "image/png"),
+        ):
+            saved = await db.get_note("1", await db.enqueue("1", item))
+            assert saved.saved_at.utcoffset().total_seconds() == 0
+
+    async def test_concurrent_url_saves_return_one_note(self):
+        db = await self.start_database()
+        item = NoteInput.from_text("https://garden.test/p")
+        first, second = await asyncio.gather(
+            db.enqueue("1", item), db.enqueue("1", item)
+        )
+        assert first == second
+        assert len(await db.list_notes("1")) == 1
+        assert await db.enqueue("2", item) != first
+        for suffix in ("?q=1", "#s"):
+            assert (
+                await db.enqueue("1", NoteInput.from_text(item.value + suffix)) != first
+            )
+        text = NoteInput.from_text("same text")
+        assert await db.enqueue("1", text) != await db.enqueue("1", text)
+
+    async def test_legacy_duplicate_replay(self):
+        db = await self.start_database()
+        item = NoteInput.from_text("https://garden.test/p")
+        async with connection(self.dsn) as conn:
+            ids = await conn.fetch(
+                "INSERT INTO notes (owner_id, kind, value, telegram_message_id) VALUES ('1','url',$1,91),('1','url',$1,92) RETURNING id",
+                item.value,
+            )
+        assert await db.enqueue("1", item, telegram_message_id=92) == ids[1]["id"]
+        assert await db.enqueue("1", item) == ids[0]["id"]
+        assert len(await db.list_notes("1")) == 2
 
     async def test_telegram_intake_is_searchable_in_web(self):
         db = await self.start_database()
@@ -500,6 +557,131 @@ class TestPostgresIntegration:
             assert links["Keyword-only note"] in keyword_results.text
             assert "Similarity" not in keyword_results.text
 
+    async def test_import_on_upload(self):
+        db = await self.start_database()
+        a = NoteInput.from_text("https://article.test/empty")
+        first = await db.get_note("1", await db.enqueue("1", a))
+        entries = (
+            '<DT><A HREF="https://article.test/empty">Existing</A>'
+            '<DT><A HREF="https://article.test/garden">Bookmarkword</A>'
+            '<DT><A HREF="https://article.test/garden">Repeat</A>'
+            '<DT><A HREF="file:///old">Unsupported</A>'
+        )
+
+        def upload(client, entries, auth=("1", "first")):
+            return client.post(
+                "/api/bookmarks",
+                auth=auth,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-PKA-Upload": "1",
+                },
+                content=f"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>{entries}</DL>".encode(),
+            )
+
+        with TestClient(web.app) as client:
+            assert upload(client, entries).json() == {
+                "added": 1,
+                "already_saved": 2,
+                "skipped": 1,
+            }
+            (garden,) = await db.list_notes("1", "bookmarkword")
+            assert garden.status == "queued" and garden.page_title == "Bookmarkword"
+            assert upload(client, entries).json() == {
+                "added": 0,
+                "already_saved": 3,
+                "skipped": 1,
+            }
+            assert upload(client, entries, ("2", "second")).json()["added"] == 2
+            assert await db.get_note("2", garden.id) is None
+            assert (await db.get_note("1", first.id)).saved_at == first.saved_at
+            assert await self.run_job(db, fetcher=self.fetcher)
+            assert await self.run_job(db, fetcher=self.fetcher)
+            processed = await db.get_note("1", garden.id)
+            assert (
+                processed.page_title == "Growing a city garden"
+                and processed.saved_at == garden.saved_at
+            )
+            assert await db.list_notes("1", "bookmarkword") == []
+            assert upload(client, entries).json()["added"] == 0
+            assert await db.get_note("1", garden.id) == processed
+            assert (
+                upload(
+                    client, '<DT><A HREF="https://article.test/other">Offlineword</A>'
+                ).json()["added"]
+                == 1
+            )
+            while await self.run_job(db, fetcher=self.fetcher):
+                pass
+            (failed,) = await db.list_notes("1", "offlineword")
+            assert failed.status == "failed"
+
+    async def test_unusable_extracted_titles_preserve_bookmark_names(self):
+        db = await self.start_database()
+        fetcher = AsyncMock(spec=PageFetcher)
+        for index, title in enumerate((" ", None, "invalid\0title", "\ud800")):
+            item = NoteInput.from_text(f"https://article.test/{index}")
+            assert await db.import_bookmarks("1", [(item, "Bookmark name")]) == (1, 0)
+            fetcher.fetch.return_value = ExtractionResult(
+                "Readable article", title, item.value
+            )
+            assert await self.run_job(db, fetcher=fetcher)
+            note = await db.get_note("1", await db.enqueue("1", item))
+            assert (note.status, note.page_title, note.text) == (
+                "ready",
+                "Bookmark name",
+                "Readable article",
+            )
+
+    async def test_bookmark_batch_rollback_and_concurrent_saves(self):
+        db = await self.start_database()
+        a = NoteInput.from_text("https://a.test")
+        b = NoteInput.from_text("https://b.test")
+        async with connection(self.dsn) as conn:
+            await conn.execute(
+                "ALTER TABLE notes ADD CONSTRAINT simulate_failure CHECK (value <> 'https://b.test')"
+            )
+        with pytest.raises(asyncpg.CheckViolationError):
+            await db.import_bookmarks("1", [(a, "A"), (b, "B")])
+        assert await db.list_notes("1") == []
+        async with connection(self.dsn) as conn:
+            await conn.execute("ALTER TABLE notes DROP CONSTRAINT simulate_failure")
+        x, y, note_id = await asyncio.gather(
+            db.import_bookmarks("1", [(a, "A"), (b, "B")]),
+            db.import_bookmarks("1", [(b, "Other"), (a, "Other")]),
+            db.enqueue("1", a),
+        )
+        notes = await db.list_notes("1")
+        assert len(notes) == 2 and note_id in [n.id for n in notes]
+        assert sum(x) + sum(y) == 4
+        assert x[0] + y[0] == (
+            1 if (await db.get_note("1", note_id)).page_title is None else 2
+        )
+
+    async def test_date_range_precedes_search_limit(self):
+        db = await self.start_database()
+        async with connection(self.dsn) as conn:
+            await conn.execute("""INSERT INTO notes(owner_id,kind,value,status,saved_at,embedding_model,embedding) VALUES
+                ('1','text','start','ready','2026-12-14 21:00Z','m','[0,1]'),
+                ('1','text','end','ready','2026-12-15 21:00Z','m','[1,0]'),
+                ('1','text','legacy','ready',NULL,'m','[1,0]'),
+                ('2','text','private','ready','2026-12-15 00:00Z','m','[1,0]')""")
+        start = datetime.fromisoformat("2026-12-14T21:00:00+00:00")
+        end = datetime.fromisoformat("2026-12-15T21:00:00+00:00")
+        bounds = dict(saved_from=start, saved_before=end)
+        assert [n.value for n in await db.list_notes("1", **bounds)] == ["start"]
+        assert [
+            n.value
+            for n in await db.search_similar(
+                "1", Embedding("m", [1.0, 0.0]), limit=1, **bounds
+            )
+        ] == ["start"]
+        assert [n.value for n in await db.list_notes("1", saved_from=end)] == ["end"]
+        assert [n.value for n in await db.list_notes("1", saved_before=end)] == [
+            "start"
+        ]
+        assert len(await db.list_notes("1")) == 3
+
     async def test_concurrent_migrations_create_the_fresh_schema(self):
         await asyncio.gather(self.upgrade_database(), self.upgrade_database())
 
@@ -508,7 +690,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "003_note_images"
+                == "004_note_metadata"
             )
             assert (
                 await conn.fetchval(
