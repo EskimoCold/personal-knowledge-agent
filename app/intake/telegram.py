@@ -9,13 +9,15 @@ from typing import Any
 import asyncpg
 import httpx
 
+from app.notes.audio import MAX_AUDIO_BYTES
 from app.notes.images import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_photo
 from app.notes.models import NoteInput
 from app.storage.postgres import Postgres, open_postgres
 
 logger = logging.getLogger(__name__)
 HELP = (
-    "Send a text note or a standalone HTTP(S) link. Use /search <query> to find notes."
+    "Send text, a link, a photo, an audio file or a voice message. "
+    "Use /search <query> to find notes."
 )
 HEARTBEAT = Path("/tmp/pka-telegram-heartbeat")
 
@@ -238,6 +240,29 @@ async def handle_update(
                 note_input = await _prepare_photo(client, message)
             except ValueError:
                 reply = "Could not accept that photo. Send a JPEG or PNG up to 8 MiB."
+    elif "voice" in message or "audio" in message:
+        if not os.getenv("WHISPER_MODEL_PATH", "").strip():
+            reply = "Audio transcription is not configured."
+        else:
+            recording = message.get("voice", message.get("audio"))
+            caption = message.get("caption", "")
+            try:
+                if (
+                    not isinstance(recording, dict)
+                    or not isinstance(recording.get("file_id"), str)
+                    or not recording["file_id"]
+                    or not isinstance(caption, str)
+                    or not _file_size_allowed(
+                        recording.get("file_size"), MAX_AUDIO_BYTES
+                    )
+                ):
+                    raise TelegramFileRejected
+                audio = await download_telegram_file(
+                    client, recording["file_id"], max_bytes=MAX_AUDIO_BYTES
+                )
+                note_input = NoteInput.from_audio(caption, audio)
+            except ValueError:
+                reply = "Could not accept that recording. Send audio up to 20 MiB."
     elif search and search[0] == "/search":
         reply = search_reply(search[1].strip() if len(search) == 2 else "")
         reply_options["link_preview_options"] = {"is_disabled": True}

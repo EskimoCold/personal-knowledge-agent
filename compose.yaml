@@ -13,6 +13,7 @@ x-app: &app
 
 x-database-env: &database-env
   DATABASE_URL: postgresql://pka:pka@db/pka
+  WHISPER_MODEL_PATH: ${WHISPER_MODEL_PATH:-}
 
 x-embeddings-env: &embeddings-env
   LOCAL_EMBEDDINGS_URL: ${LOCAL_EMBEDDINGS_URL:-}

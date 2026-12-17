@@ -155,6 +155,41 @@ class TestWeb:
             assert response.status_code == 422
             self.db.enqueue.assert_awaited_once()
 
+    def test_audio_upload_requires_configuration_and_bounded_authenticated_file(
+        self, monkeypatch
+    ):
+        monkeypatch.delenv("WHISPER_MODEL_PATH", raising=False)
+        monkeypatch.setattr(web, "MAX_AUDIO_BYTES", 12)
+        files = {"audio": ("note.ogg", b"OggSvoice", "audio/ogg")}
+        headers = {"X-PKA-Upload": "1"}
+        with TestClient(web.app) as client:
+            assert 'name="audio"' not in client.get("/", auth=self.auth).text
+            assert (
+                client.post(
+                    "/api/audio", files=files, headers=headers, auth=self.auth
+                ).status_code
+                == 503
+            )
+            monkeypatch.setenv("WHISPER_MODEL_PATH", "/models/test.bin")
+            assert 'name="audio"' in client.get("/", auth=self.auth).text
+            assert (
+                client.post("/api/audio", files=files, headers=headers).status_code
+                == 401
+            )
+            assert (
+                client.post("/api/audio", files=files, auth=self.auth).status_code
+                == 403
+            )
+            for data, status in [(b"fake", 422), (b"OggS" + bytes(10), 413)]:
+                response = client.post(
+                    "/api/audio",
+                    auth=self.auth,
+                    headers=headers,
+                    files={"audio": ("note.ogg", data, "audio/ogg")},
+                )
+                assert response.status_code == status
+        self.db.enqueue.assert_not_awaited()
+
     def test_incomplete_photo_upload_does_not_drop_the_caption(self):
         self.embedder = SimpleNamespace(supports_images=True)
         output = BytesIO()

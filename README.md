@@ -31,6 +31,12 @@ docker compose -f compose.yaml -f compose.gpu.yaml --profile embeddings exec -T 
   python -c 'from urllib.request import urlopen; print(urlopen("http://127.0.0.1:8000/health").read().decode())'
 ```
 
+## Audio notes
+
+Put a multilingual whisper.cpp model such as `ggml-base.bin` in `./models`, set `WHISPER_MODEL_PATH=/models/ggml-base.bin` and rebuild the Compose services. A blank path disables audio intake. The worker uses local FFmpeg and whisper-cli. For native development, install both on the worker's PATH.
+
+Choose **Audio** in the web app, or send an audio file or voice message in an allowed Telegram chat. MP3, Ogg/Opus, WAV, M4A, FLAC and WebM are supported up to 20 MiB and 10 minutes. Decoding and duration checks run in the worker. Original bytes and optional captions stay in PostgreSQL. Keyword search covers the transcript even if summarization later fails. Successful summaries use the normal embedding settings.
+
 ## Telegram photos
 
 Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` (comma-separated numeric IDs) and `LOCAL_EMBEDDINGS_URL`. Enable both the `telegram` and `embeddings` Compose profiles. Send a photo with or without a caption in a private chat. Sign in to the web app with the same numeric user ID. The bot saves the largest suitable photo size Telegram supplies and applies the same JPEG/PNG limits as web uploads.

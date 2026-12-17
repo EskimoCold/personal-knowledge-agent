@@ -8,6 +8,7 @@ import uvicorn
 
 from app.logging import configure_logging
 from app.notes.models import Job, NoteInput, ProcessedNote
+from app.processing import transcription
 from app.processing.embeddings import Embedder, EmbeddingError, open_embedder
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
@@ -77,6 +78,11 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
     try:
         logger.info("source_extraction_started")
         note = NoteInput(job.kind, job.value)
+        if job.kind == "audio":
+            stage = "transcription"
+            note = NoteInput(
+                "audio", await transcription.transcribe_audio(job.audio or b"")
+            )
         async with asyncio.timeout(PROCESSING_TIMEOUT_SECONDS):
             text = await extract_text(note, fetcher)
         logger.info("source_extracted", source_characters=len(text))
