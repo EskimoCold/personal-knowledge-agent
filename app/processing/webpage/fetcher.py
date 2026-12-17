@@ -50,7 +50,10 @@ class PageFetcher:
                         str(final_url.copy_with(fragment=None)),
                     )
                 except PageError:
-                    pass
+                    if not self.settings.keenable_enabled:
+                        raise
+            elif not self.settings.keenable_enabled:
+                raise PageError("Local article extraction requires HTML or XHTML.")
             self.client.cookies.clear()
             return await self._with_retries(self._keenable, str(final_url))
         finally:
