@@ -2,11 +2,24 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Literal
 from uuid import uuid4
 
 import asyncpg
 
-from app.notes.models import Embedding, Job, Note, NoteInput, ProcessedNote
+from app.notes.models import (
+    Embedding,
+    Job,
+    Note,
+    NoteInput,
+    ProcessedNote,
+    custom_tag,
+    validated_edit_value,
+)
+
+
+class URLConflict(ValueError):
+    """The owner already has a note for the requested URL."""
 
 
 @asynccontextmanager
@@ -36,6 +49,16 @@ class Postgres:
             )
             yield conn
 
+    async def _url_id(
+        self, conn: asyncpg.Connection, owner_id: str, url: str
+    ) -> int | None:
+        return await conn.fetchval(
+            """SELECT id FROM notes WHERE owner_id=$1 AND kind='url'
+               AND md5(value)=md5($2) AND value=$2 ORDER BY id LIMIT 1""",
+            owner_id,
+            url,
+        )
+
     async def _save_url(
         self,
         conn: asyncpg.Connection,
@@ -53,12 +76,7 @@ class Postgres:
             )
             if replay is not None:
                 return replay, False
-        existing = await conn.fetchval(
-            """SELECT id FROM notes WHERE owner_id=$1 AND kind='url'
-               AND md5(value)=md5($2) AND value=$2 ORDER BY id LIMIT 1""",
-            owner_id,
-            url,
-        )
+        existing = await self._url_id(conn, owner_id, url)
         if existing is not None:
             return existing, False
         note_id = await conn.fetchval(
@@ -92,9 +110,9 @@ class Postgres:
         return await self._pool.fetchval(
             """
             INSERT INTO notes (
-                owner_id, kind, value, telegram_message_id, image_data, image_media_type
+                owner_id, kind, value, telegram_message_id, image_data, image_media_type, document_name
             )
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (owner_id, telegram_message_id)
             DO UPDATE SET telegram_message_id = EXCLUDED.telegram_message_id
             RETURNING id
@@ -105,6 +123,7 @@ class Postgres:
             telegram_message_id,
             note_input.image,
             note_input.image_media_type,
+            note_input.document_name,
         )
 
     async def import_bookmarks(
@@ -129,14 +148,14 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, error, page_title, saved_at
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1
               AND ($3::timestamptz IS NULL OR saved_at >= $3)
               AND ($4::timestamptz IS NULL OR saved_at < $4)
-              AND ($2 = '' OR (
-                  (status = 'ready' OR kind = 'url' OR text IS NOT NULL) AND strpos(
-                      lower(concat_ws(' ', value, page_title, text, summary, array_to_string(tags, ' '))),
+              AND ($2 = '' OR strpos(lower(array_to_string(custom_tags, ' ')), lower($2)) > 0 OR (
+                  (status = 'ready' OR kind = 'url' OR document_name IS NOT NULL OR text IS NOT NULL) AND strpos(
+                      lower(concat_ws(' ', value, page_title, document_name, text, summary, array_to_string(tags, ' '))),
                       lower($2)
                   ) > 0
               ))
@@ -153,7 +172,7 @@ class Postgres:
     async def get_note(self, owner_id: str, note_id: int) -> Note | None:
         row = await self._pool.fetchrow(
             """
-            SELECT id, kind, value, status, text, summary, tags, error, page_title, saved_at
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1 AND id = $2
             """,
@@ -161,6 +180,61 @@ class Postgres:
             note_id,
         )
         return Note(**row) if row is not None else None
+
+    async def edit_note(self, owner_id: str, note_id: int, value: str) -> bool:
+        # Take the same lock as URL saves before locking the note.
+        async with self._url_transaction(owner_id) as conn:
+            row = await conn.fetchrow(
+                "SELECT kind, value, document_name FROM notes WHERE owner_id=$1 AND id=$2 FOR UPDATE",
+                owner_id,
+                note_id,
+            )
+            if row is None:
+                return False
+            if row["value"] == value:
+                return True
+            value = validated_edit_value(row["kind"], value, row["document_name"])
+            if row["value"] == value:
+                return True
+            if (
+                row["kind"] == "url"
+                and await self._url_id(conn, owner_id, value) is not None
+            ):
+                raise URLConflict("You already have a note for this URL.")
+            await conn.execute(
+                """UPDATE notes SET value=$3, status='queued', claim_token=NULL, lease_until=NULL,
+                       text=NULL, page_title=NULL, summary=NULL, tags='{}', error=NULL,
+                       embedding=NULL, embedding_model=NULL
+                   WHERE owner_id=$1 AND id=$2""",
+                owner_id,
+                note_id,
+                value,
+            )
+            return True
+
+    async def change_tag(
+        self, owner_id: str, note_id: int, tag: str, action: Literal["add", "remove"]
+    ) -> bool:
+        updated = await self._pool.fetchval(
+            """UPDATE notes SET custom_tags = CASE
+                   WHEN $4 = 'remove' THEN array_remove(custom_tags, $3)
+                   WHEN $3 = ANY(custom_tags) THEN custom_tags
+                   ELSE array_append(custom_tags, $3) END
+               WHERE owner_id=$1 AND id=$2 RETURNING id""",
+            owner_id,
+            note_id,
+            custom_tag(tag),
+            action,
+        )
+        return updated is not None
+
+    async def delete_note(self, owner_id: str, note_id: int) -> bool:
+        deleted = await self._pool.fetchval(
+            "DELETE FROM notes WHERE owner_id=$1 AND id=$2 RETURNING id",
+            owner_id,
+            note_id,
+        )
+        return deleted is not None
 
     async def get_photo(self, owner_id: str, note_id: int) -> tuple[bytes, str] | None:
         row = await self._pool.fetchrow(
@@ -266,7 +340,7 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, error, page_title, saved_at,
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name,
                    embedding <=> $4::double precision[]::vector AS cosine_distance
             FROM notes
             WHERE owner_id = $1 AND status = 'ready'
@@ -285,3 +359,23 @@ class Postgres:
             saved_before,
         )
         return [Note(**row) for row in rows]
+
+    @asynccontextmanager
+    async def export_notes(
+        self, owner_id: str
+    ) -> AsyncIterator[AsyncIterator[asyncpg.Record]]:
+        async with (
+            self._pool.acquire() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            # One row may include an 8 MiB photo.
+            rows = conn.cursor(
+                """
+                SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
+                       page_title, document_name, saved_at, image_media_type, image_data
+                FROM notes WHERE owner_id = $1 ORDER BY id
+                """,
+                owner_id,
+                prefetch=1,
+            )
+            yield aiter(rows)

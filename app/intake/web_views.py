@@ -90,6 +90,18 @@ PHOTO_FORM = """
 </form>
 """
 
+DOCUMENT_FORM = """
+<details>
+  <summary>Import a document</summary>
+  <form id="document-form" data-note-form data-note-path="{root}/notes/" method="post" action="{root}/api/documents">
+    <label for="document">Document file</label>
+    <input id="document" name="document" type="file" accept=".md,.markdown,.pdf,.docx" required aria-describedby="document-limit">
+    <p class="hint" id="document-limit">Markdown, PDF with selectable text, or Word (.docx). Up to 8 MiB and 100,000 characters.</p>
+    <div class="form-actions"><button type="submit">Import document</button><p role="status"></p></div>
+  </form>
+</details>
+"""
+
 BOOKMARK_FORM = """
 <details>
   <summary>Import browser bookmarks</summary>
@@ -131,7 +143,9 @@ HOME_SCRIPT = """
     for (const button of inputTypes) {
       button.addEventListener("click", () => {
         for (const choice of inputTypes) choice.setAttribute("aria-pressed", String(choice === button));
-        for (const form of forms) form.hidden = form.id !== button.getAttribute("aria-controls");
+        for (const choice of inputTypes) {
+          document.getElementById(choice.getAttribute("aria-controls")).hidden = choice !== button;
+        }
       });
     }
     inputTypes[0].click();
@@ -149,9 +163,19 @@ HOME_SCRIPT = """
       try {
         const data = new FormData(form);
         const isPhoto = form.enctype === "multipart/form-data";
-        const headers = isPhoto ? { "X-PKA-Upload": "1" } : { "Content-Type": "application/json" };
-        const body = isPhoto ? data : JSON.stringify({ value: data.get("value") });
-        const response = await fetch(form.action, { method: "POST", headers, body });
+        const file = data.get("document");
+        const url = new URL(form.action);
+        let headers = { "Content-Type": "application/json" };
+        let body = JSON.stringify({ value: data.get("value") });
+        if (file) {
+          url.searchParams.set("filename", file.name);
+          headers = { "Content-Type": "application/octet-stream", "X-PKA-Upload": "1" };
+          body = file;
+        } else if (isPhoto) {
+          headers = { "X-PKA-Upload": "1" };
+          body = data;
+        }
+        const response = await fetch(url, { method: "POST", headers, body });
         const result = await response.json().catch(() => null);
         if (!response.ok) {
           status.textContent = typeof result?.detail === "string" ? result.detail : "Couldn't save. Try again.";
@@ -292,9 +316,8 @@ def render_home(
             score_label = "Vector similarity" if reranked else "Similarity"
             metadata += f" · {score_label} {1 - distance:z.2f}"
             has_similarity = True
-        title = (
-            f"<strong>{escape(note.page_title)}</strong><br>" if note.page_title else ""
-        )
+        heading = note.document_name or note.page_title
+        title = f"<strong>{escape(heading)}</strong><br>" if heading else ""
         rows.append(
             '<li class="note-row">'
             f'<p class="note-meta">{top_match}{metadata}</p>'
@@ -375,6 +398,7 @@ def render_home(
     {NOTE_FORM.format(root=root)}
     {PHOTO_FORM.format(root=root) if photos_available else ""}
     {BOOKMARK_FORM.format(root=root)}
+    {DOCUMENT_FORM.format(root=root)}
   </section>
   <section id="find" class="search" aria-labelledby="find-title">
     <h2 id="find-title">Find a note</h2>
@@ -396,11 +420,49 @@ def render_home(
     {answer_panel}
     <h3>{title}</h3>
     {ranking_hint}<div id="{"search-results" if searching else "recent-results"}">{results}</div>
+    <p>Export all notes · <a href="{root}/api/export/json" download>JSON</a> · <a href="{root}/api/export/md" download>Markdown</a></p>
   </section>
 </main>
 {DATE_SCRIPT}{HOME_SCRIPT}""",
         status_code=503 if search_error else 200,
     )
+
+
+DETAIL_SCRIPT = """
+<script>
+  for (const form of document.querySelectorAll("[data-method]")) {
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const method = form.dataset.method;
+      if (method === "DELETE" && !window.confirm("Permanently delete this note?")) return;
+      const body = method === "DELETE" ? {confirmed: true} : Object.fromEntries(new FormData(form));
+      const button = form.querySelector("button");
+      const status = form.querySelector("[role=status]");
+      if (method === "PATCH" && form.elements.value.value === form.elements.value.defaultValue) {
+        status.textContent = "No changes to save.";
+        return;
+      }
+      button.disabled = true;
+      status.textContent = "Saving…";
+      try {
+        const response = await fetch(form.getAttribute("action"), {
+          method, headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)
+        });
+        if (response.ok) {
+          if (method === "DELETE") location.assign(form.dataset.home);
+          else location.reload();
+          return;
+        }
+        const result = await response.json();
+        status.textContent = typeof result.detail === "string" ? result.detail : "Check the form and try again.";
+      } catch {
+        status.textContent = "Connection interrupted. Refresh to check the note.";
+      }
+      button.disabled = false;
+    });
+  }
+</script>
+"""
 
 
 def render_note(
@@ -411,9 +473,13 @@ def render_note(
     note_id = note.id
     label = {"url": "Submitted link", "image": "Caption", "text": "Submitted text"}
     fields = (
+        ("Document", note.document_name),
         ("Webpage title", note.page_title),
         (label[note.kind], note.value),
-        ("Extracted text", note.text if note.kind != "image" else None),
+        (
+            "Extracted text",
+            note.text if note.kind != "image" and not note.document_name else None,
+        ),
         ("Summary", note.summary),
         ("Tags", ", ".join(note.tags)),
         ("Error", note.error),
@@ -434,6 +500,17 @@ def render_note(
         if note.kind == "image"
         else ""
     )
+    action = f"{root}/api/notes/{note_id}"
+    tag_list = "".join(
+        f'''<li><form method="post" action="{action}/tags" data-method="POST">
+          <input type="hidden" name="action" value="remove">
+          <input type="hidden" name="tag" value="{escape(tag)}">
+          <span>{escape(tag)}</span>
+          <button type="submit" aria-label="Remove {escape(tag)}">Remove</button>
+          <span role="status"></span>
+        </form></li>'''
+        for tag in note.custom_tags
+    )
     return page(
         f"Note {note_id}",
         f"""{header}
@@ -442,5 +519,25 @@ def render_note(
   <p class="note-meta">{NOTE_TYPES[note.kind]} · <strong>{escape(note.status.capitalize())}</strong>{saved_date(note, zone)}{refresh}</p>
   {image}
   {sections}
-</main>{DATE_SCRIPT}""",
+  <details class="edit-note">
+    <summary>Edit note</summary>
+    <form method="post" action="{action}" data-method="PATCH">
+      <label for="edit-value">{label[note.kind]}</label>
+      <textarea id="edit-value" name="value" rows="4" {"" if note.kind == "image" else "required"}>
+{escape(note.value)}</textarea>
+      <div class="form-actions"><button type="submit">Save changes</button><span role="status"></span></div>
+    </form>
+  </details>
+  <h2>Custom tags</h2>
+  {f'<ul class="custom-tags">{tag_list}</ul>' if tag_list else ""}
+  <form method="post" action="{action}/tags" data-method="POST">
+    <input type="hidden" name="action" value="add">
+    <label for="custom-tag">New tag</label>
+    <div class="search-row"><input id="custom-tag" name="tag" required maxlength="200"><button type="submit">Add</button></div>
+    <p role="status"></p>
+  </form>
+  <form class="delete-note" method="post" action="{action}" data-method="DELETE" data-home="{root}/">
+    <button type="submit">Delete note</button><p role="status"></p>
+  </form>
+</main>{DATE_SCRIPT}{DETAIL_SCRIPT}""",
     )

@@ -108,6 +108,98 @@ class TestWeb:
                 assert "2026-12-15" in response.text
                 assert "https://a.test" in response.text
 
+    def test_import_document_preserves_long_text_filename_and_scope(self):
+        value = "    a document line\n" * 800
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/documents",
+                params={"filename": "Paper.md"},
+                auth=self.auth,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-PKA-Upload": "1",
+                },
+                content=value.encode(),
+            )
+            assert response.status_code == 201 and response.json() == {"id": 23}
+            with_long_text = client.post(
+                "/api/notes", auth=self.auth, json={"value": value}
+            )
+            assert with_long_text.status_code == 422
+            home = client.get("/", auth=self.auth).text
+            for path in ("/api/documents", "/api/export/json", "/api/export/md"):
+                assert path in home
+        owner, saved = self.db.enqueue.await_args.args
+        assert (owner, saved.kind, saved.value, saved.document_name) == (
+            "101",
+            "text",
+            value,
+            "Paper.md",
+        )
+
+    def test_document_editor_preserves_leading_blank_line(self):
+        value = "\n    indented Markdown\r\n"
+        self.db.get_note.return_value = Note(
+            23, "text", value, "queued", None, None, [], None, document_name="code.md"
+        )
+        with TestClient(web.app) as client:
+            detail = client.get("/notes/23", auth=self.auth).text
+        # The HTML parser consumes the first newline after the opening textarea tag.
+        assert f"required>\n{value}</textarea>" in detail
+
+    @pytest.mark.parametrize(
+        ("filename", "content", "expected"),
+        [
+            ("file.md", b"x" * 100001, 413),
+            ("file.md", b"x" * (8 * 1024**2 + 1), 413),
+            ("../file.md", b"body", 422),
+            ("file.doc", b"body", 422),
+            ("file.md", b"   ", 422),
+        ],
+    )
+    def test_invalid_document_does_not_enqueue(self, filename, content, expected):
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/documents",
+                params={"filename": filename},
+                auth=self.auth,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-PKA-Upload": "1",
+                },
+                content=content,
+            )
+        assert response.status_code == expected
+        self.db.enqueue.assert_not_awaited()
+
+    async def test_interrupted_document_does_not_enqueue(self):
+        from fastapi import HTTPException, Request
+
+        request = Request(
+            {
+                "type": "http",
+                "headers": [
+                    (b"x-pka-upload", b"1"),
+                    (b"content-type", b"application/octet-stream"),
+                ],
+                "state": {"db": self.db},
+            },
+            AsyncMock(
+                side_effect=[
+                    {
+                        "type": "http.request",
+                        "body": b"# Valid prefix",
+                        "more_body": True,
+                    },
+                    {"type": "http.disconnect"},
+                ]
+            ),
+        )
+        with pytest.raises(HTTPException) as error:
+            await web.import_document(request, "101", "report.md")
+        assert error.value.status_code == 422
+        self.db.enqueue.assert_not_awaited()
+
     async def test_interrupted_bookmark_upload(self):
         from fastapi import HTTPException, Request
 
@@ -244,6 +336,84 @@ class TestWeb:
             assert payload not in response.text
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
             assert client.get("/notes/23", auth=("202", "second")).status_code == 404
+
+    def test_manage_routes_require_owner_json_and_delete_confirmation(self):
+        self.db.edit_note = AsyncMock(return_value=True)
+        self.db.change_tag = AsyncMock(return_value=True)
+        self.db.delete_note = AsyncMock(return_value=True)
+        path = "/api/notes/23"
+        with TestClient(web.app) as client:
+            for method, suffix, payload, mutation in [
+                ("PATCH", "", {"value": "changed"}, self.db.edit_note),
+                (
+                    "POST",
+                    "/tags",
+                    {"action": "add", "tag": "Later"},
+                    self.db.change_tag,
+                ),
+                ("DELETE", "", {"confirmed": True}, self.db.delete_note),
+            ]:
+                assert (
+                    client.request(method, path + suffix, json=payload).status_code
+                    == 401
+                )
+                assert client.request(
+                    method,
+                    path + suffix,
+                    auth=self.auth,
+                    headers={"Content-Type": "text/plain"},
+                    content="{}",
+                ).status_code in {415, 422}
+                mutation.assert_not_awaited()
+                assert (
+                    client.request(
+                        method, path + suffix, auth=self.auth, json=payload
+                    ).status_code
+                    == 204
+                )
+                assert mutation.await_args.args[:2] == ("101", 23)
+                mutation.return_value = False
+                assert (
+                    client.request(
+                        method, path + suffix, auth=("202", "second"), json=payload
+                    ).status_code
+                    == 404
+                )
+
+            self.db.delete_note.reset_mock()
+            for payload in [
+                {},
+                {"confirmed": False},
+                {"confirmed": "true"},
+                {"confirmed": 1},
+            ]:
+                assert (
+                    client.request(
+                        "DELETE", path, auth=self.auth, json=payload
+                    ).status_code
+                    == 422
+                )
+            self.db.delete_note.assert_not_awaited()
+
+    def test_manage_controls_preserve_mount_path_and_escape_values(self):
+        self.db.get_note.return_value = Note(
+            23,
+            "image",
+            "</textarea>",
+            "queued",
+            None,
+            None,
+            [],
+            None,
+            custom_tags=['"early" <draft>'],
+        )
+        with TestClient(web.app, root_path="/journal") as client:
+            detail = client.get("/journal/notes/23", auth=self.auth).text
+        assert 'action="/journal/api/notes/23"' in detail
+        assert 'action="/journal/api/notes/23/tags"' in detail
+        assert 'data-home="/journal/"' in detail
+        assert "&lt;/textarea&gt;" in detail
+        assert "&quot;early&quot; &lt;draft&gt;" in detail
 
     def test_only_json_creates_notes_for_authenticated_owner(self):
         with TestClient(web.app) as client:
