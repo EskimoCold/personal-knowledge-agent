@@ -92,6 +92,13 @@ def _docx_text(data: bytes) -> str:
     if body is None:
         raise ValueError(_INVALID_DOCX)
 
+    inline_characters = {
+        f"{ns}tab": "\t",
+        f"{ns}br": "\n",
+        f"{ns}cr": "\n",
+        f"{ns}noBreakHyphen": "\u2011",
+        f"{ns}softHyphen": "\u00ad",
+    }
     fragments: list[str] = []
     for element in body.iter():
         if element.tag == f"{ns}p":
@@ -100,10 +107,8 @@ def _docx_text(data: bytes) -> str:
             for field in element:
                 if field.tag == f"{ns}t":
                     fragments.append(field.text or "")
-                elif field.tag == f"{ns}tab":
-                    fragments.append("\t")
-                elif field.tag in (f"{ns}br", f"{ns}cr"):
-                    fragments.append("\n")
+                elif field.tag in inline_characters:
+                    fragments.append(inline_characters[field.tag])
     return "".join(fragments).removeprefix("\n")
 
 

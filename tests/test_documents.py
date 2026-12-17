@@ -71,6 +71,12 @@ def test_docx_preserves_paragraphs_controls_and_table_text():
     )
 
 
+def test_docx_preserves_inline_hyphens():
+    run = "<w:t>COVID</w:t><w:noBreakHyphen/><w:t>19 and re</w:t><w:softHyphen/><w:t>use</w:t>"
+    data = docx(document(f"<w:p><w:r>{run}</w:r></w:p>"))
+    assert extract_document("hyphens.docx", data) == "COVID\u201119 and re\u00aduse"
+
+
 @pytest.mark.parametrize(
     "data",
     [
