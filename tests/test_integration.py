@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import json
 import os
 import sys
@@ -743,6 +744,47 @@ class TestPostgresIntegration:
             response = client.get("/", auth=("1", "first"), params={"q": "Сохранено"})
             assert f"/notes/{note.id}" in response.text
 
+    @pytest.mark.parametrize("caption", ["", "Photo from my trip"])
+    async def test_telegram_photo_replay_and_processing(self, monkeypatch, caption):
+        db = await self.start_database()
+        monkeypatch.setenv("LOCAL_EMBEDDINGS_URL", "http://embeddings/v1/embeddings")
+        image = BytesIO()
+        Image.new("RGB", (10, 10), "green").save(image, "PNG")
+        data = image.getvalue()
+
+        def respond(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=data)
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "photos/photo.png"}}
+            )
+
+        message = {
+            "message_id": 45,
+            "chat": {"id": 1, "type": "private"},
+            "from": {"id": 1},
+            "photo": [{"file_id": "file1", "width": 10, "height": 10}],
+        }
+        if caption:
+            message["caption"] = caption
+        async with httpx.AsyncClient(
+            base_url="https://telegram.test/botTEST/",
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for _ in range(2):
+                await handle_update(client, db, {1}, {"message": message})
+
+        [note] = await db.list_notes("1")
+        assert note.value == caption
+        assert await db.get_photo("1", note.id) == (data, "image/png")
+        assert await db.get_photo("2", note.id) is None
+        vector = Embedding("photos", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        assert await self.run_job(db, embedder)
+        assert embedder.embed.await_args.kwargs["image"] == data
+        [found] = await db.search_similar("1", vector)
+        assert found.id == note.id
+
     async def test_semantic_search_ranks_compatible_embeddings_for_the_owner(self):
         db = await self.start_database()
         query = "network perimeter"
@@ -1000,6 +1042,103 @@ class TestPostgresIntegration:
         ]
         assert len(await db.list_notes("1")) == 3
 
+    async def test_audio_transcripts_from_web_and_telegram(self, monkeypatch):
+        from app.processing.exceptions import ProcessingError
+
+        db = await self.start_database()
+        monkeypatch.setenv("WHISPER_MODEL_PATH", "/models/test.bin")
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/audio",
+                auth=("1", "first"),
+                files={"audio": ("meeting.mp3", b"ID3meeting", "audio/mpeg")},
+                data={"caption": "Monday"},
+                headers={"X-PKA-Upload": "1"},
+            )
+        assert response.status_code == 201
+        voice = {
+            "message": {
+                "message_id": 88,
+                "chat": {"type": "private", "id": 2},
+                "from": {"id": 2},
+                "voice": {"file_id": "voice-message"},
+            }
+        }
+
+        def respond(request):
+            if request.method == "GET":
+                return httpx.Response(200, content=b"OggSvoice")
+            return httpx.Response(
+                200, json={"ok": True, "result": {"file_path": "voice/file.oga"}}
+            )
+
+        async with httpx.AsyncClient(
+            base_url="https://telegram.test/botTEST/",
+            transport=httpx.MockTransport(respond),
+        ) as client:
+            for _ in range(2):
+                await handle_update(client, db, {2}, voice)
+
+        transcript = AsyncMock(
+            side_effect={
+                b"ID3meeting": "Eucalyptus project deadline",
+                b"OggSvoice": "Cinnamon tea recipe",
+            }.__getitem__
+        )
+        monkeypatch.setattr("app.processing.transcription.transcribe_audio", transcript)
+        vector = Embedding("audio", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        assert await self.run_job(db, embedder)
+        self.summarizer.summarize.side_effect = ProcessingError("Summary unavailable.")
+        assert await self.run_job(db, embedder)
+        assert not await self.run_job(db, embedder)
+        [meeting] = await db.list_notes("1", "eucalyptus")
+        assert meeting.id == response.json()["id"]
+        assert meeting.value == "Monday" and meeting.status == "ready"
+        assert not await db.list_notes("2", "eucalyptus")
+        [found] = await db.search_similar("1", vector)
+        assert found.id == meeting.id
+        [recording] = await db.list_notes("2", "cinnamon")
+        assert recording.status == "failed"
+        assert not await db.list_notes("1", "cinnamon")
+        with TestClient(web.app) as client:
+            page = client.get(f"/notes/{meeting.id}", auth=("1", "first"))
+            assert "Eucalyptus project deadline" in page.text
+            assert "Monday" in page.text
+            [exported] = client.get("/api/export/json", auth=("1", "first")).json()
+            assert exported["id"] == meeting.id
+            assert exported["audio_base64"] == base64.b64encode(b"ID3meeting").decode()
+            markdown = client.get("/api/export/md", auth=("1", "first")).text
+            assert "Eucalyptus project deadline" in markdown
+            assert "Cinnamon tea recipe" not in markdown
+        assert await db.edit_note("1", meeting.id, "")
+        assert (await db.get_note("1", meeting.id)).value == ""
+
+    @pytest.mark.parametrize("revision", ["004_note_audio", "006_document_name"])
+    async def test_upgrade_preserves_existing_recordings_or_documents(self, revision):
+        await self.upgrade_database(revision)
+        async with connection(self.dsn) as conn:
+            if revision == "004_note_audio":
+                await conn.execute(
+                    "INSERT INTO notes(owner_id,kind,value,audio_data) "
+                    "VALUES ('1','audio','Meeting',$1)",
+                    b"ID3meeting",
+                )
+            else:
+                await conn.execute(
+                    "INSERT INTO notes(owner_id,kind,value,document_name) "
+                    "VALUES ('1','text','Minutes','meeting.md')"
+                )
+        db = await self.start_database()
+        async with db.export_notes("1") as rows:
+            [saved] = [row async for row in rows]
+        if revision == "004_note_audio":
+            assert saved["audio_data"] == b"ID3meeting"
+            assert saved["document_name"] is None
+        else:
+            assert saved["document_name"] == "meeting.md"
+            assert saved["audio_data"] is None
+
     async def test_concurrent_migrations_create_the_fresh_schema(self):
         await asyncio.gather(self.upgrade_database(), self.upgrade_database())
 
@@ -1008,7 +1147,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "006_document_name"
+                == "007_merge_audio_documents"
             )
             assert (
                 await conn.fetchval(

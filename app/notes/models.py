@@ -4,7 +4,9 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-NoteKind = Literal["text", "url", "image"]
+from app.notes.audio import audio_format
+
+NoteKind = Literal["text", "url", "image", "audio"]
 MAX_DOCUMENT_CHARS = 100_000
 
 
@@ -46,6 +48,7 @@ class NoteInput:
     image: bytes | None = None
     image_media_type: str | None = None
     document_name: str | None = None
+    audio: bytes | None = None
 
     @classmethod
     def from_text(cls, value: str) -> "NoteInput":
@@ -77,6 +80,11 @@ class NoteInput:
     def from_photo(cls, caption: str, image: bytes, media_type: str) -> "NoteInput":
         return cls("image", _note_text(caption, required=False), image, media_type)
 
+    @classmethod
+    def from_audio(cls, caption: str, audio: bytes) -> "NoteInput":
+        audio_format(audio)
+        return cls("audio", _note_text(caption, required=False), audio=audio)
+
 
 def validated_edit_value(
     kind: NoteKind, value: str, document_name: str | None = None
@@ -88,7 +96,7 @@ def validated_edit_value(
         if link.kind != "url":
             raise ValueError("Enter a valid HTTP or HTTPS URL.")
         return link.value
-    return _note_text(value, required=kind != "image")
+    return _note_text(value, required=kind not in ("image", "audio"))
 
 
 def custom_tag(value: str) -> str:
@@ -126,6 +134,7 @@ class Job:
     value: str
     claim_token: UUID
     image: bytes | None = None
+    audio: bytes | None = None
 
 
 @dataclass(frozen=True)

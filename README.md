@@ -8,7 +8,7 @@ Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up th
 
 Open **Import a document** in the notebook to save a UTF-8 Markdown file, a PDF with selectable text, or a Word (.docx) file. Each file becomes one editable note with its filename and extracted text. The limits are 8 MiB per file and 100,000 extracted characters. Word imports include paragraphs and tables from the document body. The notebook keeps the extracted text. Scanned PDFs require an OCR step before upload.
 
-Use **Export all notes** below the results to download your full collection as JSON or Markdown. Both downloads include note contents, tags, and saved photos across all processing states.
+Use **Export all notes** below the results to download your full collection as JSON or Markdown. Both downloads include note contents, tags, saved photos, and recordings across all processing states.
 
 ## Article privacy
 
@@ -58,3 +58,13 @@ EmbeddingGemma 2 selects CUDA when PyTorch can see a GPU. It uses the CPU when C
 docker compose -f compose.yaml -f compose.gpu.yaml --profile embeddings exec -T embeddings \
   python -c 'from urllib.request import urlopen; print(urlopen("http://127.0.0.1:8000/health").read().decode())'
 ```
+
+## Audio notes
+
+Put a multilingual whisper.cpp model such as `ggml-base.bin` in `./models`, set `WHISPER_MODEL_PATH=/models/ggml-base.bin` and rebuild the Compose services. A blank path disables audio intake. The worker uses local FFmpeg and whisper-cli. For native development, install both on the worker's PATH.
+
+Choose **Audio** in the web app, or send an audio file or voice message in an allowed Telegram chat. MP3, Ogg/Opus, WAV, M4A, FLAC and WebM are supported up to 20 MiB and 10 minutes. Decoding and duration checks run in the worker. Original bytes and optional captions stay in PostgreSQL. Keyword search covers the transcript even if summarization later fails. Successful summaries use the normal embedding settings.
+
+## Telegram photos
+
+Set `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS` (comma-separated numeric IDs) and `LOCAL_EMBEDDINGS_URL`. Enable both the `telegram` and `embeddings` Compose profiles. Send a photo with or without a caption in a private chat. Sign in to the web app with the same numeric user ID. The bot saves the largest suitable photo size Telegram supplies and applies the same JPEG/PNG limits as web uploads.

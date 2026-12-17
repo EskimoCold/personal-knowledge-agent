@@ -108,3 +108,26 @@ async def test_markdown_preserves_fields_as_literal_text_and_inlines_original_ph
     encoded = base64.b64encode(data["image_data"]).decode()
     assert f"![Photo](data:image/png;base64,{encoded})" in body
     assert "2026-12-17T00:00:00+00:00" in body
+
+
+async def test_audio_exports_preserve_the_recording_and_transcript():
+    recording = note(
+        kind="audio",
+        value="Meeting",
+        text="Review the agenda.",
+        audio_data=b"OggS\x00\xff",
+        image_data=None,
+        image_media_type=None,
+    )
+    _, body = await download("json", recording)
+    [exported] = json.loads(body)
+    assert (
+        base64.b64decode(exported["audio_base64"], validate=True)
+        == recording["audio_data"]
+    )
+    _, body = await download("md", recording)
+    assert "Meeting" in body and "Review the agenda." in body
+    assert (
+        f"[Recording](data:application/octet-stream;base64,{exported['audio_base64']})"
+        in body
+    )

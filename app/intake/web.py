@@ -27,6 +27,7 @@ from app.intake.documents import (
 )
 from app.intake.exports import export_response
 from app.intake.web_views import SearchExplanation, render_home, render_note
+from app.notes.audio import MAX_AUDIO_BYTES
 from app.notes.images import MAX_IMAGE_BYTES, decode_photo
 from app.notes.models import Note, NoteInput
 from app.processing.embeddings import EmbeddingError, open_embedder
@@ -286,6 +287,7 @@ async def home(
         semantic_selected=mode == "semantic"
         or (mode is None and not query and embedder is not None),
         photos_available=getattr(embedder, "supports_images", False),
+        audio_available=bool(os.getenv("WHISPER_MODEL_PATH", "").strip()),
         search_error=search_error,
         explanation=explanation,
         answers_available=search_client is not None and embedder is not None,
@@ -404,27 +406,27 @@ async def create_note(
     return {"id": await request.state.db.enqueue(owner_id, note_input)}
 
 
-class PhotoUploadTooLarge(MultiPartException):
+class UploadTooLarge(MultiPartException):
     """The upload exceeded its total request size limit."""
 
 
-class PhotoFormParser(MultiPartParser):
+class UploadFormParser(MultiPartParser):
     complete = False
 
     def on_end(self) -> None:
         self.complete = True
 
 
-async def photo_upload_stream(request: Request) -> AsyncGenerator[bytes, None]:
+async def upload_stream(request: Request, limit: int) -> AsyncGenerator[bytes, None]:
     size = 0
     try:
         async for chunk in request.stream():
             size += len(chunk)
-            if size > MAX_IMAGE_BYTES + 64 * 1024:
-                raise PhotoUploadTooLarge("Upload a photo up to 8 MiB.")
+            if size > limit + 64 * 1024:
+                raise UploadTooLarge("File exceeds the upload limit.")
             yield chunk
     except ClientDisconnect:
-        raise MultiPartException("Photo upload was interrupted.") from None
+        raise MultiPartException("Upload was interrupted.") from None
 
 
 @app.post("/api/photos", status_code=201)
@@ -433,43 +435,63 @@ async def create_photo(request: Request, owner_id: Owner) -> dict[str, int]:
         raise HTTPException(403, "Missing photo upload header.")
     if not getattr(request.state.embedder, "supports_images", False):
         raise HTTPException(503, "Photo uploads require local embeddings.")
+    image, caption = await read_upload(request, "photo", MAX_IMAGE_BYTES)
+    try:
+        _, media_type = await run_in_threadpool(decode_photo, image)
+        note_input = NoteInput.from_photo(caption, image, media_type)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {"id": await request.state.db.enqueue(owner_id, note_input)}
+
+
+@app.post("/api/audio", status_code=201)
+async def create_audio(request: Request, owner_id: Owner) -> dict[str, int]:
+    if request.headers.get("x-pka-upload") != "1":
+        raise HTTPException(403, "Missing audio upload header.")
+    if not os.getenv("WHISPER_MODEL_PATH", "").strip():
+        raise HTTPException(503, "Audio transcription is not configured.")
+    audio, caption = await read_upload(request, "audio", MAX_AUDIO_BYTES)
+    try:
+        note_input = NoteInput.from_audio(caption, audio)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    return {"id": await request.state.db.enqueue(owner_id, note_input)}
+
+
+async def read_upload(request: Request, field: str, limit: int) -> tuple[bytes, str]:
+    invalid = f"Upload one {field} file and an optional caption."
     content_type = request.headers.get("content-type", "").partition(";")[0]
     if content_type.strip().lower() != "multipart/form-data":
         raise HTTPException(415, "Send multipart/form-data.")
-    parser = PhotoFormParser(
+    parser = UploadFormParser(
         request.headers,
-        photo_upload_stream(request),
+        upload_stream(request, limit),
         max_files=1,
         max_fields=1,
         max_part_size=48_000,
     )
     try:
         form = await parser.parse()
-    except PhotoUploadTooLarge as exc:
+    except UploadTooLarge as exc:
         raise HTTPException(413, exc.message) from None
     except (MultiPartException, MultipartParseError):
-        raise HTTPException(422, "Upload one photo and an optional caption.") from None
+        raise HTTPException(422, invalid) from None
     try:
-        upload = form.get("photo")
+        upload = form.get(field)
         caption = form.get("caption", "")
         if (
             not parser.complete
             or not isinstance(upload, UploadFile)
             or not isinstance(caption, str)
-            or set(form) - {"photo", "caption"}
+            or set(form) - {field, "caption"}
         ):
-            raise HTTPException(422, "Upload one photo and an optional caption.")
-        image = await upload.read(MAX_IMAGE_BYTES + 1)
-        if len(image) > MAX_IMAGE_BYTES:
-            raise HTTPException(413, "Upload a photo up to 8 MiB.")
-        try:
-            _, media_type = await run_in_threadpool(decode_photo, image)
-            note_input = NoteInput.from_photo(caption, image, media_type)
-        except ValueError as exc:
-            raise HTTPException(422, str(exc)) from None
+            raise HTTPException(422, invalid)
+        data = await upload.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413, "File exceeds the upload limit.")
+        return data, caption
     finally:
         await form.close()
-    return {"id": await request.state.db.enqueue(owner_id, note_input)}
 
 
 @app.post("/api/bookmarks")

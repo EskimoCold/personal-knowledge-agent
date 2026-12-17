@@ -110,9 +110,10 @@ class Postgres:
         return await self._pool.fetchval(
             """
             INSERT INTO notes (
-                owner_id, kind, value, telegram_message_id, image_data, image_media_type, document_name
+                owner_id, kind, value, telegram_message_id, image_data, image_media_type,
+                document_name, audio_data
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             ON CONFLICT (owner_id, telegram_message_id)
             DO UPDATE SET telegram_message_id = EXCLUDED.telegram_message_id
             RETURNING id
@@ -124,6 +125,7 @@ class Postgres:
             note_input.image,
             note_input.image_media_type,
             note_input.document_name,
+            note_input.audio,
         )
 
     async def import_bookmarks(
@@ -264,7 +266,7 @@ class Postgres:
             FROM next_note
             WHERE notes.id = next_note.id
             RETURNING notes.id, notes.kind, notes.value, notes.claim_token,
-                      notes.image_data AS image
+                      notes.image_data AS image, notes.audio_data AS audio
             """,
             uuid4(),
         )
@@ -368,11 +370,11 @@ class Postgres:
             self._pool.acquire() as conn,
             conn.transaction(isolation="repeatable_read", readonly=True),
         ):
-            # One row may include an 8 MiB photo.
+            # Stream a single photo or recording at a time.
             rows = conn.cursor(
                 """
                 SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
-                       page_title, document_name, saved_at, image_media_type, image_data
+                       page_title, document_name, saved_at, image_media_type, image_data, audio_data
                 FROM notes WHERE owner_id = $1 ORDER BY id
                 """,
                 owner_id,

@@ -11,7 +11,12 @@ def _markdown_note(note: dict):
     if note["saved_at"]:
         yield f"\nSaved {note['saved_at']}\n"
 
-    source_label = {"text": "Original text", "url": "URL", "image": "Caption"}
+    source_label = {
+        "text": "Original text",
+        "url": "URL",
+        "image": "Caption",
+        "audio": "Caption",
+    }
     for label, value in (
         ("Title", note["page_title"]),
         ("File", note["document_name"]),
@@ -30,6 +35,8 @@ def _markdown_note(note: dict):
             yield f"\n**{label}**\n\n    {literal}\n"
     if note["image_base64"] is not None:
         yield f"\n![Photo](data:{note['image_media_type']};base64,{note['image_base64']})\n"
+    if note["kind"] == "audio":
+        yield f"\n[Recording](data:application/octet-stream;base64,{note['audio_base64']})\n"
 
 
 def export_response(rows: AsyncIterable[Mapping], format: Literal["json", "md"]):
@@ -43,6 +50,9 @@ def export_response(rows: AsyncIterable[Mapping], format: Literal["json", "md"])
             note["image_base64"] = (
                 base64.b64encode(image).decode("ascii") if image is not None else None
             )
+            audio = note.pop("audio_data", None)
+            if audio is not None:
+                note["audio_base64"] = base64.b64encode(audio).decode("ascii")
             if note["saved_at"] is not None:
                 note["saved_at"] = note["saved_at"].isoformat()
             if format == "json":

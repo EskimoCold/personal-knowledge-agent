@@ -1,6 +1,7 @@
 import logging
 import os
-from asyncio import run, sleep
+import re
+from asyncio import run, sleep, timeout, to_thread
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -8,12 +9,15 @@ from typing import Any
 import asyncpg
 import httpx
 
+from app.notes.audio import MAX_AUDIO_BYTES
+from app.notes.images import MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, decode_photo
 from app.notes.models import NoteInput
 from app.storage.postgres import Postgres, open_postgres
 
 logger = logging.getLogger(__name__)
 HELP = (
-    "Send a text note or a standalone HTTP(S) link. Use /search <query> to find notes."
+    "Send text, a link, a photo, an audio file or a voice message. "
+    "Use /search <query> to find notes."
 )
 HEARTBEAT = Path("/tmp/pka-telegram-heartbeat")
 
@@ -21,6 +25,14 @@ HEARTBEAT = Path("/tmp/pka-telegram-heartbeat")
 class TelegramError(Exception):
     def __init__(self, status_code: int | None = None):
         self.status_code = status_code
+
+
+class TelegramProtocolError(TelegramError):
+    pass
+
+
+class TelegramFileRejected(ValueError):
+    pass
 
 
 def healthcheck() -> int:
@@ -40,21 +52,139 @@ async def telegram_request(
     client: httpx.AsyncClient, method: str, **data: object
 ) -> Any:
     try:
-        response = await client.post(method, json=data)
+        response = await client.post(method, json=data, follow_redirects=False)
         response.raise_for_status()
         payload = response.json()
     except httpx.HTTPStatusError as error:
         raise TelegramError(error.response.status_code) from None
-    except (httpx.HTTPError, ValueError):
+    except httpx.HTTPError:
         # Telegram URLs contain the bot token, and responses can contain notes.
         raise TelegramError from None
+    except ValueError:
+        raise TelegramProtocolError from None
     if (
         not isinstance(payload, dict)
         or payload.get("ok") is not True
         or "result" not in payload
     ):
-        raise TelegramError
+        raise TelegramProtocolError
     return payload["result"]
+
+
+def _file_size_allowed(size: object, max_bytes: int) -> bool:
+    return size is None or (type(size) is int and 0 < size <= max_bytes)
+
+
+def _retryable_file_status(status: int) -> bool:
+    return status in (408, 429) or 500 <= status < 600
+
+
+async def download_telegram_file(
+    client: httpx.AsyncClient, file_id: str, *, max_bytes: int
+) -> bytes:
+    try:
+        file = await telegram_request(client, "getFile", file_id=file_id)
+    except TelegramProtocolError:
+        raise TelegramFileRejected from None
+    except TelegramError as error:
+        if error.status_code is not None and not _retryable_file_status(
+            error.status_code
+        ):
+            raise TelegramFileRejected from None
+        raise
+    if not isinstance(file, dict) or not _file_size_allowed(
+        file.get("file_size"), max_bytes
+    ):
+        raise TelegramFileRejected
+    path = file.get("file_path")
+    if (
+        not isinstance(path, str)
+        or not re.fullmatch(r"[a-zA-Z0-9._/-]+", path)
+        or any(part in {"", ".", ".."} for part in path.split("/"))
+    ):
+        raise TelegramFileRejected
+
+    url = client.base_url.copy_with(path=f"/file{client.base_url.path}{path}")
+    data = bytearray()
+    try:
+        async with (
+            timeout(30),
+            client.stream(
+                "GET",
+                url,
+                headers={"Accept-Encoding": "identity"},
+                follow_redirects=False,
+            ) as response,
+        ):
+            if _retryable_file_status(response.status_code):
+                raise TelegramError(response.status_code)
+            if response.status_code != 200:
+                raise TelegramFileRejected
+            if (
+                response.headers.get("content-encoding", "identity").strip().lower()
+                != "identity"
+            ):
+                raise TelegramFileRejected
+            content_length = response.headers.get("content-length")
+            if content_length is not None:
+                try:
+                    declared_size = int(content_length)
+                except ValueError:
+                    raise TelegramFileRejected from None
+                if not _file_size_allowed(declared_size, max_bytes):
+                    raise TelegramFileRejected
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > max_bytes:
+                    raise TelegramFileRejected
+                data.extend(chunk)
+    except (httpx.HTTPError, TimeoutError):
+        raise TelegramError from None
+    if not data:
+        raise TelegramFileRejected
+    return bytes(data)
+
+
+def _photo_file_ids(sizes: object) -> list[str]:
+    if not isinstance(sizes, list):
+        raise TelegramFileRejected
+    candidates = []
+    for size in sizes:
+        if not isinstance(size, dict):
+            continue
+        width, height = size.get("width"), size.get("height")
+        candidate = size.get("file_id")
+        if (
+            type(width) is int
+            and width > 0
+            and type(height) is int
+            and height > 0
+            and width * height <= MAX_IMAGE_PIXELS
+            and isinstance(candidate, str)
+            and candidate
+            and _file_size_allowed(size.get("file_size"), MAX_IMAGE_BYTES)
+        ):
+            candidates.append((width * height, candidate))
+    return [file_id for _, file_id in sorted(candidates, reverse=True)]
+
+
+async def _prepare_photo(
+    client: httpx.AsyncClient, message: dict[str, Any]
+) -> NoteInput:
+    caption = message.get("caption", "")
+    if not isinstance(caption, str):
+        raise TelegramFileRejected
+    for file_id in _photo_file_ids(message["photo"]):
+        try:
+            image = await download_telegram_file(
+                client, file_id, max_bytes=MAX_IMAGE_BYTES
+            )
+            photo, media_type = await to_thread(decode_photo, image)
+        except ValueError:
+            # Telegram may omit the byte size until getFile or download.
+            continue
+        photo.close()
+        return NoteInput.from_photo(caption, image, media_type)
+    raise TelegramFileRejected
 
 
 def search_reply(query: str) -> str:
@@ -100,8 +230,40 @@ async def handle_update(
     text = message.get("text")
     reply = HELP
     reply_options = {}
+    note_input = None
     search = (text or "").split(maxsplit=1)
-    if search and search[0] == "/search":
+    if "photo" in message:
+        if not os.getenv("LOCAL_EMBEDDINGS_URL", "").strip():
+            reply = "Photo notes require local embeddings."
+        else:
+            try:
+                note_input = await _prepare_photo(client, message)
+            except ValueError:
+                reply = "Could not accept that photo. Send a JPEG or PNG up to 8 MiB."
+    elif "voice" in message or "audio" in message:
+        if not os.getenv("WHISPER_MODEL_PATH", "").strip():
+            reply = "Audio transcription is not configured."
+        else:
+            recording = message.get("voice", message.get("audio"))
+            caption = message.get("caption", "")
+            try:
+                if (
+                    not isinstance(recording, dict)
+                    or not isinstance(recording.get("file_id"), str)
+                    or not recording["file_id"]
+                    or not isinstance(caption, str)
+                    or not _file_size_allowed(
+                        recording.get("file_size"), MAX_AUDIO_BYTES
+                    )
+                ):
+                    raise TelegramFileRejected
+                audio = await download_telegram_file(
+                    client, recording["file_id"], max_bytes=MAX_AUDIO_BYTES
+                )
+                note_input = NoteInput.from_audio(caption, audio)
+            except ValueError:
+                reply = "Could not accept that recording. Send audio up to 20 MiB."
+    elif search and search[0] == "/search":
         reply = search_reply(search[1].strip() if len(search) == 2 else "")
         reply_options["link_preview_options"] = {"is_disabled": True}
     elif text is not None and text != "/start":
@@ -109,11 +271,11 @@ async def handle_update(
             note_input = NoteInput.from_text(text)
         except ValueError:
             reply = "Could not accept that note. Send a shorter text note or a valid HTTP(S) link."
-        else:
-            note_id = await db.enqueue(
-                str(sender_id), note_input, telegram_message_id=message["message_id"]
-            )
-            reply = f"Received note #{note_id}. Check its status in the web app."
+    if note_input is not None:
+        note_id = await db.enqueue(
+            str(sender_id), note_input, telegram_message_id=message["message_id"]
+        )
+        reply = f"Received note #{note_id}. Check its status in the web app."
 
     try:
         await telegram_request(
@@ -200,6 +362,7 @@ async def main() -> None:
         ) from None
 
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     async with (
         open_postgres() as db,
         httpx.AsyncClient(

@@ -14,10 +14,19 @@ RUN uv sync --locked --no-dev --extra "$EMBEDDING_EXTRA"
 COPY app ./app
 USER 10001:10001
 
+FROM base AS speech
+ADD --checksum=sha256:7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445 https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.6 /tmp/whisper.tar.gz
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
+    && mkdir /src && tar -xzf /tmp/whisper.tar.gz -C /src --strip-components=1 \
+    && cmake -S /src -B /build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF \
+        -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
+    && cmake --build /build --target whisper-cli -j 2
+
 FROM base AS app
+COPY --from=speech /build/bin/whisper-cli /usr/local/bin/
 ENV CMAKE_ARGS="-DGGML_NATIVE=OFF" CMAKE_BUILD_PARALLEL_LEVEL=2
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake poppler-utils util-linux \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg poppler-utils util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN uv sync --locked --no-dev --extra local-model
