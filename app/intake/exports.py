@@ -18,6 +18,7 @@ def _markdown_note(note: dict):
         "audio": "Caption",
     }
     for label, value in (
+        ("Bookmark title", note["bookmark_title"]),
         ("Title", note["page_title"]),
         ("File", note["document_name"]),
         (source_label[note["kind"]], note["value"]),

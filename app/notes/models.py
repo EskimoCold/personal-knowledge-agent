@@ -125,6 +125,7 @@ class Note:
     saved_at: datetime | None = None
     custom_tags: list[str] = field(default_factory=list)
     document_name: str | None = None
+    bookmark_title: str | None = None
 
 
 @dataclass(frozen=True)

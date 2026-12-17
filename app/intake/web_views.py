@@ -285,7 +285,7 @@ def render_search_explanation(
     sources = ""
     if explanation.sources:
         links = "".join(
-            f'<li><a href="{root}/notes/{note.id}{zone_query}">{escape(note.page_title or note_preview(note))}</a></li>'
+            f'<li><a href="{root}/notes/{note.id}{zone_query}">{escape(note.bookmark_title or note.page_title or note_preview(note))}</a></li>'
             for note in explanation.sources
         )
         sources = f"<h4>Sources</h4><ul>{links}</ul>"
@@ -313,6 +313,7 @@ def render_home(
     start: str = "",
     through: str = "",
     zone: ZoneInfo | None = None,
+    date_error: str | None = None,
 ) -> HTMLResponse:
     root = quote(root_path.rstrip("/"))
     searching = bool(q.strip() or start or through)
@@ -334,8 +335,10 @@ def render_home(
             score_label = "Vector similarity" if reranked else "Similarity"
             metadata += f" · {score_label} {1 - distance:z.2f}"
             has_similarity = True
-        heading = note.document_name or note.page_title
+        heading = note.document_name or note.bookmark_title or note.page_title
         title = f"<strong>{escape(heading)}</strong><br>" if heading else ""
+        if note.page_title and note.page_title != heading:
+            title += f"{escape(note.page_title)}<br>"
         rows.append(
             '<li class="note-row">'
             f'<p class="note-meta">{top_match}{metadata}</p>'
@@ -398,6 +401,14 @@ def render_home(
     answer_panel = (
         render_search_explanation(explanation, root, zone_query) if explanation else ""
     )
+    date_alert = ""
+    results_panel = f"""
+    {answer_panel}
+    <h3>{title}</h3>
+    {ranking_hint}<div id="{"search-results" if searching else "recent-results"}">{results}</div>"""
+    if date_error:
+        date_alert = f'<p class="search-error" role="alert">{escape(date_error)}</p>'
+        results_panel = ""
     query_hint = (
         "Try ‘What did I save about the blue door?’"
         if answers_available
@@ -432,7 +443,8 @@ def render_home(
         <input type="search" id="q" name="q" value="{escape(q)}" maxlength="200" placeholder="{query_hint}">
         <button type="submit">Search</button>
       </div>{mode_control}
-      <details {"open" if start or through else ""}><summary>Filter by save date</summary>
+      <details {"open" if start or through or date_error else ""}><summary>Filter by save date</summary>
+        {date_alert}
         <div class="search-options">
           <label>From <input type="date" name="from" value="{escape(start)}"></label>
           <label>Through <input type="date" name="through" value="{escape(through)}"></label>
@@ -441,14 +453,12 @@ def render_home(
         </div>
       </details>
     </form>
-    {answer_panel}
-    <h3>{title}</h3>
-    {ranking_hint}<div id="{"search-results" if searching else "recent-results"}">{results}</div>
+    {results_panel}
     <p>Export all notes · <a href="{root}/api/export/json" download>JSON</a> · <a href="{root}/api/export/md" download>Markdown</a></p>
   </section>
 </main>
 {DATE_SCRIPT}{HOME_SCRIPT}""",
-        status_code=503 if search_error else 200,
+        status_code=422 if date_error else 503 if search_error else 200,
     )
 
 
@@ -506,6 +516,7 @@ def render_note(
     }
     fields = (
         ("Document", note.document_name),
+        ("Bookmark title", note.bookmark_title),
         ("Webpage title", note.page_title),
         (label[note.kind], note.value),
         ("Extracted text", None if note.document_name else extracted),
