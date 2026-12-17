@@ -1,6 +1,8 @@
 # Personal Knowledge Agent
 
-University information security project. Save notes and links from a browser or Telegram, process them in a worker, and search the results.
+University information security project. Save notes, articles and YouTube links from a browser or Telegram, process them in a worker, and search the results.
+
+Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
 
 ## Documents and exports
 
