@@ -110,9 +110,9 @@ class Postgres:
         return await self._pool.fetchval(
             """
             INSERT INTO notes (
-                owner_id, kind, value, telegram_message_id, image_data, image_media_type
+                owner_id, kind, value, telegram_message_id, image_data, image_media_type, document_name
             )
-            VALUES ($1, $2, $3, $4, $5, $6)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (owner_id, telegram_message_id)
             DO UPDATE SET telegram_message_id = EXCLUDED.telegram_message_id
             RETURNING id
@@ -123,6 +123,7 @@ class Postgres:
             telegram_message_id,
             note_input.image,
             note_input.image_media_type,
+            note_input.document_name,
         )
 
     async def import_bookmarks(
@@ -147,14 +148,14 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1
               AND ($3::timestamptz IS NULL OR saved_at >= $3)
               AND ($4::timestamptz IS NULL OR saved_at < $4)
               AND ($2 = '' OR strpos(lower(array_to_string(custom_tags, ' ')), lower($2)) > 0 OR (
-                  (status = 'ready' OR kind = 'url' OR text IS NOT NULL) AND strpos(
-                      lower(concat_ws(' ', value, page_title, text, summary, array_to_string(tags, ' '))),
+                  (status = 'ready' OR kind = 'url' OR document_name IS NOT NULL OR text IS NOT NULL) AND strpos(
+                      lower(concat_ws(' ', value, page_title, document_name, text, summary, array_to_string(tags, ' '))),
                       lower($2)
                   ) > 0
               ))
@@ -171,7 +172,7 @@ class Postgres:
     async def get_note(self, owner_id: str, note_id: int) -> Note | None:
         row = await self._pool.fetchrow(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1 AND id = $2
             """,
@@ -184,7 +185,7 @@ class Postgres:
         # Take the same lock as URL saves before locking the note.
         async with self._url_transaction(owner_id) as conn:
             row = await conn.fetchrow(
-                "SELECT kind, value FROM notes WHERE owner_id=$1 AND id=$2 FOR UPDATE",
+                "SELECT kind, value, document_name FROM notes WHERE owner_id=$1 AND id=$2 FOR UPDATE",
                 owner_id,
                 note_id,
             )
@@ -192,7 +193,7 @@ class Postgres:
                 return False
             if row["value"] == value:
                 return True
-            value = validated_edit_value(row["kind"], value)
+            value = validated_edit_value(row["kind"], value, row["document_name"])
             if row["value"] == value:
                 return True
             if (
@@ -339,7 +340,7 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at,
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name,
                    embedding <=> $4::double precision[]::vector AS cosine_distance
             FROM notes
             WHERE owner_id = $1 AND status = 'ready'
@@ -358,3 +359,23 @@ class Postgres:
             saved_before,
         )
         return [Note(**row) for row in rows]
+
+    @asynccontextmanager
+    async def export_notes(
+        self, owner_id: str
+    ) -> AsyncIterator[AsyncIterator[asyncpg.Record]]:
+        async with (
+            self._pool.acquire() as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            # One row may include an 8 MiB photo.
+            rows = conn.cursor(
+                """
+                SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
+                       page_title, document_name, saved_at, image_media_type, image_data
+                FROM notes WHERE owner_id = $1 ORDER BY id
+                """,
+                owner_id,
+                prefetch=1,
+            )
+            yield aiter(rows)
