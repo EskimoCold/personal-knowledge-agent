@@ -3,6 +3,7 @@ import json
 import os
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,7 +19,7 @@ from PIL import Image, ImageDraw
 
 from app.intake import web
 from app.intake.telegram import handle_update
-from app.notes.models import Embedding, Job, NoteInput
+from app.notes.models import Embedding, Job, NoteInput, ProcessedNote
 from app.processing.embeddings import EMBEDDINGGEMMA_MODEL, open_embedder
 from app.processing.model_config import ModelConfig
 from app.processing.processor import process
@@ -27,7 +28,7 @@ from app.processing.webpage.config import WebpageConfig
 from app.processing.webpage.fetcher import PageFetcher
 from app.processing.webpage.models import ExtractionResult
 from app.processing.worker import run_once
-from app.storage.postgres import Postgres, open_postgres
+from app.storage.postgres import Postgres, URLConflict, open_postgres
 
 
 @asynccontextmanager
@@ -158,13 +159,13 @@ class TestPostgresIntegration:
         await self.upgrade_database()
         return await self.stack.enter_async_context(open_postgres(self.dsn))
 
-    async def upgrade_database(self):
+    async def upgrade_database(self, revision="head"):
         migration = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             "alembic",
             "upgrade",
-            "head",
+            revision,
             cwd=Path(__file__).resolve().parents[1],
             env=dict(os.environ, DATABASE_URL=self.dsn),
             stdout=asyncio.subprocess.PIPE,
@@ -172,6 +173,62 @@ class TestPostgresIntegration:
         )
         output, _ = await migration.communicate()
         assert migration.returncode == 0, output.decode(errors="replace")
+
+    async def test_import_find_edit_and_export_documents(self):
+        from tests.document_fixtures import document, docx, pdf
+
+        db = await self.start_database()
+        owner, other = ("1", "first"), ("2", "second")
+        headers = {"Content-Type": "application/octet-stream", "X-PKA-Upload": "1"}
+        long_text = "    paragraph\n" * 1000 + "unique Markdown phrase"
+        files = [
+            ("long.md", long_text.encode(), "unique Markdown phrase"),
+            ("paper.pdf", pdf("purple umbrella on page one"), "purple umbrella"),
+            (
+                "notes.docx",
+                docx(document("<w:p><w:r><w:t>saffron notebook</w:t></w:r></w:p>")),
+                "saffron notebook",
+            ),
+            ("link.md", b"https://example.org", "https://example.org"),
+        ]
+        ids = []
+        with TestClient(web.app) as client:
+            for name, data, phrase in files:
+                result = client.post(
+                    "/api/documents",
+                    params={"filename": name},
+                    headers=headers,
+                    content=data,
+                    auth=owner,
+                )
+                assert result.status_code == 201, result.text
+                note_id = result.json()["id"]
+                ids.append(note_id)
+                assert await self.run_job(db)
+                note = await db.get_note("1", note_id)
+                assert (note.kind, note.status, note.document_name) == (
+                    "text",
+                    "ready",
+                    name,
+                )
+                assert [n.id for n in await db.list_notes("1", phrase)] == [note_id]
+                assert await db.list_notes("2", phrase) == []
+            edited = long_text.replace("unique Markdown phrase", "corrected ending\n")
+            assert (
+                client.patch(
+                    f"/api/notes/{ids[0]}", auth=owner, json={"value": edited}
+                ).status_code
+                == 204
+            )
+            assert await self.run_job(db)
+            assert (await db.get_note("1", ids[0])).value == edited
+            exported = client.get("/api/export/json", auth=owner)
+            assert exported.status_code == 200
+            notes = {n["id"]: n for n in exported.json()}
+            assert set(notes) == set(ids)
+            assert notes[ids[0]]["value"] == edited
+            assert client.get("/api/export/json", auth=other).json() == []
+            assert "saffron notebook" in client.get("/api/export/md", auth=owner).text
 
     async def test_submission_processing_and_owner_scoped_search(self):
         db = await self.start_database()
@@ -328,18 +385,247 @@ class TestPostgresIntegration:
         db = await self.start_database()
         note_id = await db.enqueue("1", NoteInput("url", "https://article.test/garden"))
         original = await db.claim_job()
-        assert await db.renew_job(original, text="Extracted source")
+        assert await db.renew_job(
+            original, text="Extracted source", page_title="Stargazer"
+        )
+        assert await db.renew_job(original)
+        assert (await db.get_note("1", note_id)).page_title == "Stargazer"
         assert (await db.get_note("1", note_id)).text == "Extracted source"
         async with connection(self.dsn) as conn:
             await conn.execute(
                 "UPDATE notes SET lease_until = now() WHERE id = $1", note_id
             )
-        assert not await db.renew_job(original, text="Stale source")
+        assert not await db.renew_job(
+            original, text="Stale source", page_title="Overwrite"
+        )
         replacement = await db.claim_job()
         assert not await db.renew_job(original)
         assert not await db.finish_job(original, None, error="stale")
         assert await db.finish_job(replacement, None, error="model failed")
         assert (await db.get_note("1", note_id)).text == "Extracted source"
+
+        note = await db.get_note("1", note_id)
+        assert note.page_title == "Stargazer"
+        assert [n.id for n in await db.list_notes("1", "STARGAZER")] == [note_id]
+        assert await db.list_notes("2", "STARGAZER") == []
+
+    async def test_manage_processing_photo_and_custom_tags(self):
+        db = await self.start_database()
+        note_id = await db.enqueue(
+            "1", NoteInput.from_photo("Original", b"photo", "image/png")
+        )
+        path = f"/api/notes/{note_id}"
+        owner = ("1", "first")
+        other = ("2", "second")
+        old = await db.claim_job()
+        assert await db.renew_job(old, text="old progress")
+        with TestClient(web.app) as client:
+            for method, suffix, payload in [
+                ("PATCH", "", {"value": ""}),
+                ("POST", "/tags", {"action": "add", "tag": "private"}),
+                ("DELETE", "", {"confirmed": True}),
+            ]:
+                assert (
+                    client.request(
+                        method, path + suffix, auth=other, json=payload
+                    ).status_code
+                    == 404
+                )
+            assert (
+                client.post(
+                    path + "/tags", auth=owner, json={"tag": "My tag ", "action": "add"}
+                ).status_code
+                == 204
+            )
+            assert (await db.list_notes("1", "MY TAG"))[0].custom_tags == ["My tag"]
+            assert await db.list_notes("2", "MY TAG") == []
+            assert (
+                client.patch(path, auth=owner, json={"value": "Original "}).status_code
+                == 204
+            )
+            assert await db.renew_job(old)
+            assert client.patch(path, auth=owner, json={"value": ""}).status_code == 204
+            edited = await db.get_note("1", note_id)
+            assert (edited.value, edited.text, edited.status) == ("", None, "queued")
+            assert await db.get_photo("1", note_id) == (b"photo", "image/png")
+            assert not await db.renew_job(old, text="old progress")
+            assert not await db.finish_job(old, None, error="stale")
+            replacement = await db.claim_job()
+            assert replacement.image == old.image and replacement.value == ""
+            vector = Embedding("model", [0.0, 1.0])
+            assert await db.finish_job(
+                replacement, ProcessedNote("", None, []), embedding=vector
+            )
+            assert (await db.search_similar("1", vector))[0].custom_tags == ["My tag"]
+            assert (
+                client.post(
+                    path + "/tags",
+                    auth=owner,
+                    json={"tag": "My tag", "action": "remove"},
+                ).status_code
+                == 204
+            )
+            assert await db.list_notes("1", "my tag") == []
+            assert (await db.search_similar("1", vector))[0].status == "ready"
+            assert (
+                client.patch(
+                    path, auth=owner, json={"value": "new caption"}
+                ).status_code
+                == 204
+            )
+            pending = await db.claim_job()
+            assert (
+                client.request(
+                    "DELETE", path, auth=owner, json={"confirmed": True}
+                ).status_code
+                == 204
+            )
+            assert not await db.finish_job(pending, None, error="late")
+            assert await db.get_photo("1", note_id) is None
+            assert await db.list_notes("1") == []
+
+    async def test_edit_clears_derived_fields_and_url_collisions_preserve_both_notes(
+        self,
+    ):
+        db = await self.start_database()
+        old = "https://example.test/old"
+        existing = "https://example.test/existing"
+        new = "https://example.test/new"
+        note_id = await db.enqueue("1", NoteInput.from_text(old))
+        second = await db.enqueue("1", NoteInput.from_text(existing))
+        await db.enqueue("2", NoteInput.from_text(new))
+        vector = Embedding("model", [1.0, 0.0])
+        claim = await db.claim_job()
+        assert await db.renew_job(claim, text="Old source", page_title="Old title")
+        assert await db.finish_job(
+            claim,
+            ProcessedNote("Old source", "Old summary", ["model-tag"]),
+            error="Old warning",
+            embedding=vector,
+        )
+        before = await db.get_note("1", note_id)
+        with TestClient(web.app) as client:
+
+            def edit(value):
+                return client.patch(
+                    f"/api/notes/{note_id}", auth=("1", "first"), json={"value": value}
+                )
+
+            assert edit("invalid").status_code == 422
+            assert edit(existing).status_code == 409
+            assert edit(old).status_code == 204
+            assert (await db.get_note("1", second)).value == existing
+            assert await db.get_note("1", note_id) == before
+            assert [n.id for n in await db.search_similar("1", vector)] == [note_id]
+            assert edit(new).status_code == 204
+        after = await db.get_note("1", note_id)
+        assert after.value == new and after.status == "queued"
+        assert after.saved_at == before.saved_at and after.tags == []
+        assert after.text is after.summary is after.page_title is after.error is None
+        assert await db.list_notes("1", "Old") == []
+        async with connection(self.dsn) as conn:
+            assert await conn.fetchval(
+                "SELECT embedding IS NULL AND embedding_model IS NULL FROM notes WHERE id=$1",
+                note_id,
+            )
+
+    async def test_edited_text_is_reprocessed_with_new_generated_tags_and_vector(self):
+        db = await self.start_database()
+        note_id = await db.enqueue("1", NoteInput.from_text("Old text"))
+        self.summarizer.summarize.side_effect = lambda text: (
+            text.upper(),
+            [text.lower()],
+        )
+        embedder = AsyncMock()
+        embedder.embed.side_effect = [
+            Embedding("old", [1.0, 0.0]),
+            Embedding("new", [0.0, 1.0]),
+        ]
+        assert await self.run_job(db, embedder)
+        assert await db.change_tag("1", note_id, "Manual", "add")
+        assert await db.edit_note("1", note_id, "Updated text")
+        assert await self.run_job(db, embedder)
+        assert not await self.run_job(db, embedder)
+        embedder.embed.assert_awaited_with("UPDATED TEXT", document=True)
+        (note,) = await db.search_similar("1", Embedding("new", [0.0, 1.0]))
+        assert note.summary == "UPDATED TEXT" and note.tags == ["updated text"]
+        assert note.custom_tags == ["Manual"]
+        assert await db.list_notes("1", "Old text") == []
+
+    async def test_concurrent_tag_edits_and_url_saves(self):
+        db = await self.start_database()
+        text_id = await db.enqueue("1", NoteInput.from_text("source"))
+        assert await db.edit_note("1", text_id, " https://text.test ")
+        assert (await db.get_note("1", text_id)).kind == "text"
+        await asyncio.gather(
+            *(db.change_tag("1", text_id, tag, "add") for tag in ["one", "two", "one"])
+        )
+        assert sorted((await db.get_note("1", text_id)).custom_tags) == ["one", "two"]
+        await asyncio.gather(
+            db.change_tag("1", text_id, "one", "remove"),
+            db.change_tag("1", text_id, "three", "add"),
+        )
+        assert sorted((await db.get_note("1", text_id)).custom_tags) == ["three", "two"]
+
+        original = await db.enqueue("1", NoteInput.from_text("https://old.test"))
+        target = NoteInput.from_text("https://new.test")
+        edit, save = await asyncio.gather(
+            db.edit_note("1", original, target.value),
+            db.enqueue("1", target),
+            return_exceptions=True,
+        )
+        assert [n.id for n in await db.list_notes("1", target.value)] == [save]
+        if save == original:
+            assert edit is True
+        else:
+            assert isinstance(edit, URLConflict)
+            assert (await db.get_note("1", original)).value == "https://old.test"
+
+    async def test_migration_preserves_unknown_dates(self):
+        await self.upgrade_database("003_note_images")
+        async with connection(self.dsn) as conn:
+            await conn.execute(
+                "INSERT INTO notes(owner_id,kind,value) VALUES ('1','url','legacy')"
+            )
+        db = await self.start_database()
+        (legacy,) = await db.list_notes("1")
+        assert legacy.page_title is None and legacy.saved_at is None
+        assert legacy.custom_tags == []
+        for item in (
+            NoteInput.from_text("new"),
+            NoteInput.from_text("https://garden.test"),
+            NoteInput.from_photo("", b"bytes", "image/png"),
+        ):
+            saved = await db.get_note("1", await db.enqueue("1", item))
+            assert saved.saved_at.utcoffset().total_seconds() == 0
+
+    async def test_concurrent_url_saves_return_one_note(self):
+        db = await self.start_database()
+        item = NoteInput.from_text("https://garden.test/p")
+        first, second = await asyncio.gather(
+            db.enqueue("1", item), db.enqueue("1", item)
+        )
+        assert first == second
+        assert len(await db.list_notes("1")) == 1
+        assert await db.enqueue("2", item) != first
+        for suffix in ("?q=1", "#s"):
+            assert (
+                await db.enqueue("1", NoteInput.from_text(item.value + suffix)) != first
+            )
+        text = NoteInput.from_text("same text")
+        assert await db.enqueue("1", text) != await db.enqueue("1", text)
+
+    async def test_legacy_duplicate_replay(self):
+        db = await self.start_database()
+        item = NoteInput.from_text("https://garden.test/p")
+        async with connection(self.dsn) as conn:
+            ids = await conn.fetch(
+                "INSERT INTO notes (owner_id, kind, value, telegram_message_id) VALUES ('1','url',$1,91),('1','url',$1,92) RETURNING id",
+                item.value,
+            )
+        assert await db.enqueue("1", item, telegram_message_id=92) == ids[1]["id"]
+        assert await db.enqueue("1", item) == ids[0]["id"]
+        assert len(await db.list_notes("1")) == 2
 
     async def test_telegram_intake_is_searchable_in_web(self):
         db = await self.start_database()
@@ -500,6 +786,131 @@ class TestPostgresIntegration:
             assert links["Keyword-only note"] in keyword_results.text
             assert "Similarity" not in keyword_results.text
 
+    async def test_import_on_upload(self):
+        db = await self.start_database()
+        a = NoteInput.from_text("https://article.test/empty")
+        first = await db.get_note("1", await db.enqueue("1", a))
+        entries = (
+            '<DT><A HREF="https://article.test/empty">Existing</A>'
+            '<DT><A HREF="https://article.test/garden">Bookmarkword</A>'
+            '<DT><A HREF="https://article.test/garden">Repeat</A>'
+            '<DT><A HREF="file:///old">Unsupported</A>'
+        )
+
+        def upload(client, entries, auth=("1", "first")):
+            return client.post(
+                "/api/bookmarks",
+                auth=auth,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "X-PKA-Upload": "1",
+                },
+                content=f"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>{entries}</DL>".encode(),
+            )
+
+        with TestClient(web.app) as client:
+            assert upload(client, entries).json() == {
+                "added": 1,
+                "already_saved": 2,
+                "skipped": 1,
+            }
+            (garden,) = await db.list_notes("1", "bookmarkword")
+            assert garden.status == "queued" and garden.page_title == "Bookmarkword"
+            assert upload(client, entries).json() == {
+                "added": 0,
+                "already_saved": 3,
+                "skipped": 1,
+            }
+            assert upload(client, entries, ("2", "second")).json()["added"] == 2
+            assert await db.get_note("2", garden.id) is None
+            assert (await db.get_note("1", first.id)).saved_at == first.saved_at
+            assert await self.run_job(db, fetcher=self.fetcher)
+            assert await self.run_job(db, fetcher=self.fetcher)
+            processed = await db.get_note("1", garden.id)
+            assert (
+                processed.page_title == "Growing a city garden"
+                and processed.saved_at == garden.saved_at
+            )
+            assert await db.list_notes("1", "bookmarkword") == []
+            assert upload(client, entries).json()["added"] == 0
+            assert await db.get_note("1", garden.id) == processed
+            assert (
+                upload(
+                    client, '<DT><A HREF="https://article.test/other">Offlineword</A>'
+                ).json()["added"]
+                == 1
+            )
+            while await self.run_job(db, fetcher=self.fetcher):
+                pass
+            (failed,) = await db.list_notes("1", "offlineword")
+            assert failed.status == "failed"
+
+    async def test_unusable_extracted_titles_preserve_bookmark_names(self):
+        db = await self.start_database()
+        fetcher = AsyncMock(spec=PageFetcher)
+        for index, title in enumerate((" ", None, "invalid\0title", "\ud800")):
+            item = NoteInput.from_text(f"https://article.test/{index}")
+            assert await db.import_bookmarks("1", [(item, "Bookmark name")]) == (1, 0)
+            fetcher.fetch.return_value = ExtractionResult(
+                "Readable article", title, item.value
+            )
+            assert await self.run_job(db, fetcher=fetcher)
+            note = await db.get_note("1", await db.enqueue("1", item))
+            assert (note.status, note.page_title, note.text) == (
+                "ready",
+                "Bookmark name",
+                "Readable article",
+            )
+
+    async def test_bookmark_batch_rollback_and_concurrent_saves(self):
+        db = await self.start_database()
+        a = NoteInput.from_text("https://a.test")
+        b = NoteInput.from_text("https://b.test")
+        async with connection(self.dsn) as conn:
+            await conn.execute(
+                "ALTER TABLE notes ADD CONSTRAINT simulate_failure CHECK (value <> 'https://b.test')"
+            )
+        with pytest.raises(asyncpg.CheckViolationError):
+            await db.import_bookmarks("1", [(a, "A"), (b, "B")])
+        assert await db.list_notes("1") == []
+        async with connection(self.dsn) as conn:
+            await conn.execute("ALTER TABLE notes DROP CONSTRAINT simulate_failure")
+        x, y, note_id = await asyncio.gather(
+            db.import_bookmarks("1", [(a, "A"), (b, "B")]),
+            db.import_bookmarks("1", [(b, "Other"), (a, "Other")]),
+            db.enqueue("1", a),
+        )
+        notes = await db.list_notes("1")
+        assert len(notes) == 2 and note_id in [n.id for n in notes]
+        assert sum(x) + sum(y) == 4
+        assert x[0] + y[0] == (
+            1 if (await db.get_note("1", note_id)).page_title is None else 2
+        )
+
+    async def test_date_range_precedes_search_limit(self):
+        db = await self.start_database()
+        async with connection(self.dsn) as conn:
+            await conn.execute("""INSERT INTO notes(owner_id,kind,value,status,saved_at,embedding_model,embedding) VALUES
+                ('1','text','start','ready','2026-12-14 21:00Z','m','[0,1]'),
+                ('1','text','end','ready','2026-12-15 21:00Z','m','[1,0]'),
+                ('1','text','legacy','ready',NULL,'m','[1,0]'),
+                ('2','text','private','ready','2026-12-15 00:00Z','m','[1,0]')""")
+        start = datetime.fromisoformat("2026-12-14T21:00:00+00:00")
+        end = datetime.fromisoformat("2026-12-15T21:00:00+00:00")
+        bounds = dict(saved_from=start, saved_before=end)
+        assert [n.value for n in await db.list_notes("1", **bounds)] == ["start"]
+        assert [
+            n.value
+            for n in await db.search_similar(
+                "1", Embedding("m", [1.0, 0.0]), limit=1, **bounds
+            )
+        ] == ["start"]
+        assert [n.value for n in await db.list_notes("1", saved_from=end)] == ["end"]
+        assert [n.value for n in await db.list_notes("1", saved_before=end)] == [
+            "start"
+        ]
+        assert len(await db.list_notes("1")) == 3
+
     async def test_concurrent_migrations_create_the_fresh_schema(self):
         await asyncio.gather(self.upgrade_database(), self.upgrade_database())
 
@@ -508,7 +919,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "003_note_images"
+                == "006_document_name"
             )
             assert (
                 await conn.fetchval(
@@ -618,3 +1029,40 @@ class TestPostgresIntegration:
                 client.get(f"/notes/{note_ids[2]}/photo", auth=owner).content
                 == photos[1]
             )
+
+    async def test_export_streams_one_owner_collection_from_a_consistent_snapshot(self):
+        db = await self.start_database()
+        async with connection(self.dsn) as conn:
+            await conn.execute("""
+                INSERT INTO notes(owner_id, kind, value, status)
+                SELECT '1', 'text', i::text,
+                       (ARRAY['queued','processing','ready','failed'])[1 + i % 4]
+                FROM generate_series(1,55) AS i;
+                INSERT INTO notes(owner_id, kind, value) VALUES ('2','text','private')
+            """)
+        async with db.export_notes("1") as rows:
+            first = await anext(rows)
+            async with connection(self.dsn) as conn:
+                await conn.execute("""
+                    DELETE FROM notes WHERE owner_id='1' AND value='55';
+                    UPDATE notes SET value='changed' WHERE owner_id='1' AND value='42';
+                    INSERT INTO notes(owner_id, kind, value) VALUES ('1','text','later')
+                """)
+            exported = [first] + [row async for row in rows]
+        assert [row["value"] for row in exported] == [str(i) for i in range(1, 56)]
+        assert "claim_token" not in exported[0].keys()
+        assert {row["status"] for row in exported} == {
+            "queued",
+            "processing",
+            "ready",
+            "failed",
+        }
+
+        with TestClient(web.app) as client:
+            response = client.get("/api/export/json", auth=("2", "second"))
+            assert response.status_code == 200
+            assert [note["value"] for note in response.json()] == ["private"]
+            response = client.get("/api/export/md", auth=("1", "first"))
+            assert response.status_code == 200
+            assert response.text.count("## Note ") == 55
+            assert "changed" in response.text and "private" not in response.text
