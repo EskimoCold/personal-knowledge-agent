@@ -88,8 +88,59 @@ class TestWeb:
     )
     def test_invalid_date_range(self, params):
         with TestClient(web.app) as client:
-            assert client.get("/", params=params, auth=self.auth).status_code == 422
+            response = client.get("/", params=params, auth=self.auth)
+        assert response.status_code == 422
+        assert response.headers["content-type"].startswith("text/html")
+        assert "<details open><summary>Filter by save date" in response.text
+        assert 'role="alert"' in response.text
+        assert "No matches." not in response.text
         self.db.list_notes.assert_not_awaited()
+
+    @pytest.mark.parametrize("mode", ["keyword", "semantic"])
+    def test_reversed_dates_keep_the_search_form_and_skip_retrieval(self, mode):
+        self.embedder = SimpleNamespace(embed=AsyncMock())
+        params = {
+            "q": 'A & "B"',
+            "mode": mode,
+            "k": 3,
+            "from": "2026-12-19",
+            "through": "2026-12-17",
+            "tz": "Europe/Moscow",
+        }
+        with TestClient(web.app) as client:
+            response = client.get("/", params=params, auth=self.auth)
+        assert response.status_code == 422
+        assert "From must be on or before Through." in response.text
+        assert 'value="A &amp; &quot;B&quot;"' in response.text
+        assert f'<option value="{mode}" selected>' in response.text
+        assert '<option value="3" selected>' in response.text
+        for field in ("from", "through", "tz"):
+            assert f'name="{field}" value="{params[field]}"' in response.text
+        assert "Try keyword search" not in response.text
+        self.db.list_notes.assert_not_awaited()
+        self.db.search_similar.assert_not_awaited()
+        self.embedder.embed.assert_not_awaited()
+
+    def test_bookmark_and_webpage_titles_appear_in_results_and_detail(self):
+        note = Note(
+            12,
+            "url",
+            "https://a.test",
+            "ready",
+            "Text",
+            "Summary",
+            [],
+            None,
+            bookmark_title="Indigo <bookmark>",
+            page_title="Example & Domains",
+        )
+        self.db.list_notes.return_value = [note]
+        self.db.get_note.return_value = note
+        with TestClient(web.app) as client:
+            for path in ("/", "/notes/12"):
+                page = client.get(path, auth=self.auth).text
+                assert "Indigo &lt;bookmark&gt;" in page
+                assert "Example &amp; Domains" in page
 
     def test_escaped_title_and_save_time_in_results_and_detail(self):
         note = Note(

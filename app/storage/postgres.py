@@ -78,9 +78,18 @@ class Postgres:
                 return replay, False
         existing = await self._url_id(conn, owner_id, url)
         if existing is not None:
+            if title is not None:
+                # Re-import can restore a lost name without replacing a saved one.
+                await conn.execute(
+                    """UPDATE notes SET bookmark_title=$3
+                       WHERE owner_id=$1 AND id=$2 AND bookmark_title IS NULL""",
+                    owner_id,
+                    existing,
+                    title,
+                )
             return existing, False
         note_id = await conn.fetchval(
-            """INSERT INTO notes(owner_id, kind, value, page_title, telegram_message_id)
+            """INSERT INTO notes(owner_id, kind, value, bookmark_title, telegram_message_id)
                VALUES ($1,'url',$2,$3,$4)
                ON CONFLICT (owner_id, telegram_message_id)
                DO UPDATE SET telegram_message_id=EXCLUDED.telegram_message_id RETURNING id""",
@@ -150,14 +159,16 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
+                   page_title, bookmark_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1
               AND ($3::timestamptz IS NULL OR saved_at >= $3)
               AND ($4::timestamptz IS NULL OR saved_at < $4)
               AND ($2 = '' OR strpos(lower(array_to_string(custom_tags, ' ')), lower($2)) > 0 OR (
                   (status = 'ready' OR kind = 'url' OR document_name IS NOT NULL OR text IS NOT NULL) AND strpos(
-                      lower(concat_ws(' ', value, page_title, document_name, text, summary, array_to_string(tags, ' '))),
+                      lower(concat_ws(' ', value, page_title, bookmark_title, document_name,
+                                      text, summary, array_to_string(tags, ' '))),
                       lower($2)
                   ) > 0
               ))
@@ -174,7 +185,8 @@ class Postgres:
     async def get_note(self, owner_id: str, note_id: int) -> Note | None:
         row = await self._pool.fetchrow(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
+                   page_title, bookmark_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1 AND id = $2
             """,
@@ -205,7 +217,7 @@ class Postgres:
                 raise URLConflict("You already have a note for this URL.")
             await conn.execute(
                 """UPDATE notes SET value=$3, status='queued', claim_token=NULL, lease_until=NULL,
-                       text=NULL, page_title=NULL, summary=NULL, tags='{}', error=NULL,
+                       text=NULL, page_title=NULL, bookmark_title=NULL, summary=NULL, tags='{}', error=NULL,
                        embedding=NULL, embedding_model=NULL
                    WHERE owner_id=$1 AND id=$2""",
                 owner_id,
@@ -342,7 +354,8 @@ class Postgres:
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
-            SELECT id, kind, value, status, text, summary, tags, custom_tags, error, page_title, saved_at, document_name,
+            SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
+                   page_title, bookmark_title, saved_at, document_name,
                    embedding <=> $4::double precision[]::vector AS cosine_distance
             FROM notes
             WHERE owner_id = $1 AND status = 'ready'
@@ -374,7 +387,7 @@ class Postgres:
             rows = conn.cursor(
                 """
                 SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
-                       page_title, document_name, saved_at, image_media_type, image_data, audio_data
+                       page_title, bookmark_title, document_name, saved_at, image_media_type, image_data, audio_data
                 FROM notes WHERE owner_id = $1 ORDER BY id
                 """,
                 owner_id,

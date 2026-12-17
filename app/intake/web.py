@@ -194,17 +194,17 @@ def date_bounds(start: str, through: str, zone: ZoneInfo) -> dict[str, datetime]
         day = date.fromisoformat(raw) + timedelta(days=int(next_day))
         return datetime.combine(day, time.min, zone).astimezone(UTC)
 
-    if start and through and start > through:
-        raise HTTPException(422, "From must be on or before Through.")
     try:
         bounds = {}
         if start:
             bounds["saved_from"] = midnight(start)
         if through:
             bounds["saved_before"] = midnight(through, next_day=True)
-        return bounds
     except (ValueError, OverflowError):
         raise HTTPException(422, "Choose a valid calendar date.") from None
+    if start and through and start > through:
+        raise HTTPException(422, "From must be on or before Through.")
+    return bounds
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -228,8 +228,13 @@ async def home(
             raise HTTPException(422, "Choose a result count from 1 to 50.") from None
         result_limit = 20
 
-    zone = notebook_zone(tz)
-    bounds = date_bounds(start, through, zone)
+    zone = None
+    date_error = None
+    try:
+        zone = notebook_zone(tz)
+        bounds = date_bounds(start, through, zone)
+    except HTTPException as exc:
+        date_error = exc.detail
     query = q.strip()
     db = request.state.db
     embedder = request.state.embedder
@@ -237,7 +242,7 @@ async def home(
     search_error = None
     explanation = None
     notes = []
-    if query and mode == "semantic":
+    if not date_error and query and mode == "semantic":
         if embedder is None:
             search_error = "Semantic search is not configured."
         else:
@@ -272,7 +277,7 @@ async def home(
                 else:
                     search_error = "Semantic search is unavailable."
             notes = notes[:result_limit]
-    else:
+    elif not date_error:
         notes = await db.list_notes(owner_id, query, **bounds)
 
     return render_home(
@@ -282,7 +287,8 @@ async def home(
         result_limit=result_limit,
         start=start,
         through=through,
-        zone=zone if tz is not None or bounds else None,
+        zone=zone if tz is not None or start or through else None,
+        date_error=date_error,
         semantic_available=embedder is not None,
         semantic_selected=mode == "semantic"
         or (mode is None and not query and embedder is not None),

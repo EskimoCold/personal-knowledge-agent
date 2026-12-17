@@ -92,6 +92,24 @@ async def test_real_qwen_summarizes_article_facts_despite_embedded_request(chunk
 
 
 @pytest.mark.skipif(
+    not os.environ.get("PKA_TEST_MODEL_PATH"), reason="requires local Qwen GGUF"
+)
+def test_real_qwen_distinguishes_personal_arrangements_from_technical_topics():
+    config = ModelConfig(model_path=os.environ["PKA_TEST_MODEL_PATH"])
+    with open_summarizer(config) as summarizer:
+        for text in (
+            "# QA7K42 field notes\n\nThe sapphire kayak is moored at Dock 39. Каяк у причала.\n",
+            "Meet at the old lighthouse at half past six on Saturday.",
+        ):
+            _, tags = summarizer.summarize(text)
+            assert tags == []
+        _, tags = summarizer.summarize(
+            "The team built a nightly ETL pipeline to ingest data into PostgreSQL."
+        )
+        assert "data-engineering" in tags
+
+
+@pytest.mark.skipif(
     not os.environ.get("PKA_TEST_DATABASE_URL"),
     reason="requires Postgres with pgvector",
 )
@@ -946,7 +964,8 @@ class TestPostgresIntegration:
                 "skipped": 1,
             }
             (garden,) = await db.list_notes("1", "bookmarkword")
-            assert garden.status == "queued" and garden.page_title == "Bookmarkword"
+            assert garden.status == "queued" and garden.bookmark_title == "Bookmarkword"
+            assert garden.page_title is None
             assert upload(client, entries).json() == {
                 "added": 0,
                 "already_saved": 3,
@@ -960,9 +979,16 @@ class TestPostgresIntegration:
             processed = await db.get_note("1", garden.id)
             assert (
                 processed.page_title == "Growing a city garden"
+                and processed.bookmark_title == "Bookmarkword"
                 and processed.saved_at == garden.saved_at
             )
-            assert await db.list_notes("1", "bookmarkword") == []
+            assert await db.list_notes("1", "bookmarkword") == [processed]
+            assert await db.list_notes("1", "Growing a city garden") == [processed]
+            assert await db.list_notes("1", "Repeat") == []
+            for format in ("json", "md"):
+                exported = client.get(f"/api/export/{format}", auth=("1", "first"))
+                assert "Bookmarkword" in exported.text
+                assert "Growing a city garden" in exported.text
             assert upload(client, entries).json()["added"] == 0
             assert await db.get_note("1", garden.id) == processed
             assert (
@@ -987,7 +1013,8 @@ class TestPostgresIntegration:
             )
             assert await self.run_job(db, fetcher=fetcher)
             note = await db.get_note("1", await db.enqueue("1", item))
-            assert (note.status, note.page_title, note.text) == (
+            assert note.page_title is None
+            assert (note.status, note.bookmark_title, note.text) == (
                 "ready",
                 "Bookmark name",
                 "Readable article",
@@ -1014,9 +1041,36 @@ class TestPostgresIntegration:
         notes = await db.list_notes("1")
         assert len(notes) == 2 and note_id in [n.id for n in notes]
         assert sum(x) + sum(y) == 4
-        assert x[0] + y[0] == (
-            1 if (await db.get_note("1", note_id)).page_title is None else 2
-        )
+        assert x[0] + y[0] in (1, 2)
+        assert (await db.get_note("1", note_id)).bookmark_title in ("A", "Other")
+
+    async def test_upgrade_and_reimport_preserve_bookmark_names(self):
+        await self.upgrade_database("007_merge_audio_documents")
+        async with connection(self.dsn) as conn:
+            await conn.execute("""
+                INSERT INTO notes(owner_id, kind, value, page_title, status, text) VALUES
+                ('1', 'url', 'https://a.test', 'Pending title', 'queued', NULL),
+                ('1', 'url', 'https://b.test', 'Fetched title', 'ready', 'Body'),
+                ('2', 'url', 'https://b.test', 'Private', 'ready', 'Body')
+            """)
+        db = await self.start_database()
+        (pending,) = await db.list_notes("1", "Pending title")
+        assert pending.bookmark_title == "Pending title" and pending.page_title is None
+        job = await db.claim_job()
+        assert await db.renew_job(job, text="Body", page_title="Different title")
+        assert (await db.list_notes("1", "Pending title"))[
+            0
+        ].page_title == "Different title"
+
+        item = NoteInput.from_text("https://b.test")
+        assert await db.import_bookmarks("1", [(item, "Recovered name")]) == (0, 1)
+        assert await db.import_bookmarks("1", [(item, "Other name")]) == (0, 1)
+        (saved,) = await db.list_notes("1", "Recovered name")
+        assert saved.page_title == "Fetched title" and saved.status == "ready"
+        assert await db.list_notes("2", "Recovered name") == []
+        assert await db.edit_note("1", saved.id, "https://c.test")
+        assert await db.list_notes("1", "Recovered name") == []
+        assert (await db.get_note("1", saved.id)).bookmark_title is None
 
     async def test_date_range_precedes_search_limit(self):
         db = await self.start_database()
@@ -1147,7 +1201,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "007_merge_audio_documents"
+                == "008_bookmark_title"
             )
             assert (
                 await conn.fetchval(

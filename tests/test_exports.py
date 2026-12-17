@@ -18,6 +18,7 @@ def note(**fields):
         "tags": ["travel"],
         "custom_tags": ["project"],
         "page_title": None,
+        "bookmark_title": None,
         "document_name": None,
         "saved_at": datetime(2026, 12, 17, tzinfo=UTC),
         "error": None,
@@ -85,6 +86,24 @@ async def test_json_preserves_metadata_content_and_binary_photos():
     assert second == {
         key: value for key, value in document.items() if key != "image_data"
     }
+
+
+async def test_exports_preserve_bookmark_and_webpage_titles():
+    record = note(
+        kind="url",
+        value="https://a.test",
+        image_data=None,
+        image_media_type=None,
+        bookmark_title="Indigo bookmark",
+        page_title="Example Domains",
+    )
+    _, body = await download("json", record)
+    [saved] = json.loads(body)
+    assert saved["bookmark_title"] == "Indigo bookmark"
+    assert saved["page_title"] == "Example Domains"
+    _, markdown = await download("md", record)
+    assert "**Bookmark title**\n\n    Indigo bookmark" in markdown
+    assert "**Title**\n\n    Example Domains" in markdown
 
 
 async def test_markdown_preserves_fields_as_literal_text_and_inlines_original_photo():
