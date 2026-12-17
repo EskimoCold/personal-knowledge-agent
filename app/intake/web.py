@@ -19,6 +19,12 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import ClientDisconnect
 
 from app.intake.bookmarks import MAX_BOOKMARK_BYTES, BookmarkLimitError, parse_bookmarks
+from app.intake.documents import (
+    MAX_DOCUMENT_BYTES,
+    DocumentLimitError,
+    extract_document,
+)
+from app.intake.exports import export_response
 from app.intake.web_views import SearchExplanation, render_home, render_note
 from app.notes.images import MAX_IMAGE_BYTES, decode_photo
 from app.notes.models import Note, NoteInput
@@ -441,3 +447,45 @@ async def import_bookmarks(request: Request, owner_id: Owner) -> dict[str, int]:
         raise HTTPException(422, str(exc)) from None
     added, existing = await request.state.db.import_bookmarks(owner_id, entries)
     return {"added": added, "already_saved": existing, "skipped": skipped}
+
+
+@app.post("/api/documents", status_code=201)
+async def import_document(
+    request: Request,
+    owner_id: Owner,
+    filename: Annotated[str, Query(min_length=1, max_length=255)],
+) -> dict[str, int]:
+    if request.headers.get("x-pka-upload") != "1":
+        raise HTTPException(403, "Missing document upload header.")
+    if (
+        request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/octet-stream"
+    ):
+        raise HTTPException(415, "Send a document file.")
+    if "/" in filename or "\\" in filename or not filename.isprintable():
+        raise HTTPException(422, "Choose a valid document filename.")
+    data = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_DOCUMENT_BYTES:
+                raise DocumentLimitError("Upload a document up to 8 MiB.")
+            data.extend(chunk)
+        text = await run_in_threadpool(extract_document, filename, bytes(data))
+        note = NoteInput.from_document(filename, text)
+    except ClientDisconnect:
+        raise HTTPException(422, "Document upload was interrupted.") from None
+    except DocumentLimitError as error:
+        raise HTTPException(413, str(error)) from None
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    return {"id": await request.state.db.enqueue(owner_id, note)}
+
+
+async def export_rows(request: Request, owner_id: Owner):
+    async with request.state.db.export_notes(owner_id) as rows:
+        yield rows
+
+
+@app.get("/api/export/{format}")
+async def export_collection(format: Literal["json", "md"], rows=Depends(export_rows)):
+    return export_response(rows, format)

@@ -2,6 +2,12 @@
 
 University information security project. Save notes and links from a browser or Telegram, process them in a worker, and search the results.
 
+## Documents and exports
+
+Open **Import a document** in the notebook to save a UTF-8 Markdown file, a PDF with selectable text, or a Word (.docx) file. Each file becomes one editable note with its filename and extracted text. The limits are 8 MiB per file and 100,000 extracted characters. The notebook keeps the extracted text. Scanned PDFs require an OCR step before upload.
+
+Use **Export all notes** below the results to download your full collection as JSON or Markdown. Both downloads include note contents, tags, and saved photos across all processing states.
+
 ## Local photo and semantic search
 
 Copy `.env.example` to `.env`, configure `PKA_WEB_USERS`, and put the Qwen GGUF file named by `MODEL_PATH` in `./models`. Set `LOCAL_EMBEDDINGS_URL=http://embeddings:8000/v1/embeddings` and leave the other `EMBEDDINGS_*` settings empty.

@@ -90,6 +90,18 @@ PHOTO_FORM = """
 </form>
 """
 
+DOCUMENT_FORM = """
+<details>
+  <summary>Import a document</summary>
+  <form id="document-form" data-note-form data-note-path="{root}/notes/" method="post" action="{root}/api/documents">
+    <label for="document">Document file</label>
+    <input id="document" name="document" type="file" accept=".md,.markdown,.pdf,.docx" required aria-describedby="document-limit">
+    <p class="hint" id="document-limit">Markdown, PDF with selectable text, or Word (.docx). Up to 8 MiB and 100,000 characters.</p>
+    <div class="form-actions"><button type="submit">Import document</button><p role="status"></p></div>
+  </form>
+</details>
+"""
+
 BOOKMARK_FORM = """
 <details>
   <summary>Import browser bookmarks</summary>
@@ -131,7 +143,9 @@ HOME_SCRIPT = """
     for (const button of inputTypes) {
       button.addEventListener("click", () => {
         for (const choice of inputTypes) choice.setAttribute("aria-pressed", String(choice === button));
-        for (const form of forms) form.hidden = form.id !== button.getAttribute("aria-controls");
+        for (const choice of inputTypes) {
+          document.getElementById(choice.getAttribute("aria-controls")).hidden = choice !== button;
+        }
       });
     }
     inputTypes[0].click();
@@ -149,9 +163,19 @@ HOME_SCRIPT = """
       try {
         const data = new FormData(form);
         const isPhoto = form.enctype === "multipart/form-data";
-        const headers = isPhoto ? { "X-PKA-Upload": "1" } : { "Content-Type": "application/json" };
-        const body = isPhoto ? data : JSON.stringify({ value: data.get("value") });
-        const response = await fetch(form.action, { method: "POST", headers, body });
+        const file = data.get("document");
+        const url = new URL(form.action);
+        let headers = { "Content-Type": "application/json" };
+        let body = JSON.stringify({ value: data.get("value") });
+        if (file) {
+          url.searchParams.set("filename", file.name);
+          headers = { "Content-Type": "application/octet-stream", "X-PKA-Upload": "1" };
+          body = file;
+        } else if (isPhoto) {
+          headers = { "X-PKA-Upload": "1" };
+          body = data;
+        }
+        const response = await fetch(url, { method: "POST", headers, body });
         const result = await response.json().catch(() => null);
         if (!response.ok) {
           status.textContent = typeof result?.detail === "string" ? result.detail : "Couldn't save. Try again.";
@@ -292,9 +316,8 @@ def render_home(
             score_label = "Vector similarity" if reranked else "Similarity"
             metadata += f" · {score_label} {1 - distance:z.2f}"
             has_similarity = True
-        title = (
-            f"<strong>{escape(note.page_title)}</strong><br>" if note.page_title else ""
-        )
+        heading = note.document_name or note.page_title
+        title = f"<strong>{escape(heading)}</strong><br>" if heading else ""
         rows.append(
             '<li class="note-row">'
             f'<p class="note-meta">{top_match}{metadata}</p>'
@@ -375,6 +398,7 @@ def render_home(
     {NOTE_FORM.format(root=root)}
     {PHOTO_FORM.format(root=root) if photos_available else ""}
     {BOOKMARK_FORM.format(root=root)}
+    {DOCUMENT_FORM.format(root=root)}
   </section>
   <section id="find" class="search" aria-labelledby="find-title">
     <h2 id="find-title">Find a note</h2>
@@ -396,6 +420,7 @@ def render_home(
     {answer_panel}
     <h3>{title}</h3>
     {ranking_hint}<div id="{"search-results" if searching else "recent-results"}">{results}</div>
+    <p>Export all notes · <a href="{root}/api/export/json" download>JSON</a> · <a href="{root}/api/export/md" download>Markdown</a></p>
   </section>
 </main>
 {DATE_SCRIPT}{HOME_SCRIPT}""",
@@ -413,6 +438,10 @@ DETAIL_SCRIPT = """
       const body = method === "DELETE" ? {confirmed: true} : Object.fromEntries(new FormData(form));
       const button = form.querySelector("button");
       const status = form.querySelector("[role=status]");
+      if (method === "PATCH" && form.elements.value.value === form.elements.value.defaultValue) {
+        status.textContent = "No changes to save.";
+        return;
+      }
       button.disabled = true;
       status.textContent = "Saving…";
       try {
@@ -444,9 +473,13 @@ def render_note(
     note_id = note.id
     label = {"url": "Submitted link", "image": "Caption", "text": "Submitted text"}
     fields = (
+        ("Document", note.document_name),
         ("Webpage title", note.page_title),
         (label[note.kind], note.value),
-        ("Extracted text", note.text if note.kind != "image" else None),
+        (
+            "Extracted text",
+            note.text if note.kind != "image" and not note.document_name else None,
+        ),
         ("Summary", note.summary),
         ("Tags", ", ".join(note.tags)),
         ("Error", note.error),
@@ -490,7 +523,8 @@ def render_note(
     <summary>Edit note</summary>
     <form method="post" action="{action}" data-method="PATCH">
       <label for="edit-value">{label[note.kind]}</label>
-      <textarea id="edit-value" name="value" rows="4" {"" if note.kind == "image" else "required"}>{escape(note.value)}</textarea>
+      <textarea id="edit-value" name="value" rows="4" {"" if note.kind == "image" else "required"}>
+{escape(note.value)}</textarea>
       <div class="form-actions"><button type="submit">Save changes</button><span role="status"></span></div>
     </form>
   </details>

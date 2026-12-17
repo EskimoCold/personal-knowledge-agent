@@ -174,6 +174,62 @@ class TestPostgresIntegration:
         output, _ = await migration.communicate()
         assert migration.returncode == 0, output.decode(errors="replace")
 
+    async def test_import_find_edit_and_export_documents(self):
+        from tests.document_fixtures import document, docx, pdf
+
+        db = await self.start_database()
+        owner, other = ("1", "first"), ("2", "second")
+        headers = {"Content-Type": "application/octet-stream", "X-PKA-Upload": "1"}
+        long_text = "    paragraph\n" * 1000 + "unique Markdown phrase"
+        files = [
+            ("long.md", long_text.encode(), "unique Markdown phrase"),
+            ("paper.pdf", pdf("purple umbrella on page one"), "purple umbrella"),
+            (
+                "notes.docx",
+                docx(document("<w:p><w:r><w:t>saffron notebook</w:t></w:r></w:p>")),
+                "saffron notebook",
+            ),
+            ("link.md", b"https://example.org", "https://example.org"),
+        ]
+        ids = []
+        with TestClient(web.app) as client:
+            for name, data, phrase in files:
+                result = client.post(
+                    "/api/documents",
+                    params={"filename": name},
+                    headers=headers,
+                    content=data,
+                    auth=owner,
+                )
+                assert result.status_code == 201, result.text
+                note_id = result.json()["id"]
+                ids.append(note_id)
+                assert await self.run_job(db)
+                note = await db.get_note("1", note_id)
+                assert (note.kind, note.status, note.document_name) == (
+                    "text",
+                    "ready",
+                    name,
+                )
+                assert [n.id for n in await db.list_notes("1", phrase)] == [note_id]
+                assert await db.list_notes("2", phrase) == []
+            edited = long_text.replace("unique Markdown phrase", "corrected ending\n")
+            assert (
+                client.patch(
+                    f"/api/notes/{ids[0]}", auth=owner, json={"value": edited}
+                ).status_code
+                == 204
+            )
+            assert await self.run_job(db)
+            assert (await db.get_note("1", ids[0])).value == edited
+            exported = client.get("/api/export/json", auth=owner)
+            assert exported.status_code == 200
+            notes = {n["id"]: n for n in exported.json()}
+            assert set(notes) == set(ids)
+            assert notes[ids[0]]["value"] == edited
+            assert client.get("/api/export/json", auth=other).json() == []
+            assert "saffron notebook" in client.get("/api/export/md", auth=owner).text
+
     async def test_submission_processing_and_owner_scoped_search(self):
         db = await self.start_database()
         with TestClient(web.app) as client:
@@ -863,7 +919,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "005_custom_tags"
+                == "006_document_name"
             )
             assert (
                 await conn.fetchval(
@@ -973,3 +1029,40 @@ class TestPostgresIntegration:
                 client.get(f"/notes/{note_ids[2]}/photo", auth=owner).content
                 == photos[1]
             )
+
+    async def test_export_streams_one_owner_collection_from_a_consistent_snapshot(self):
+        db = await self.start_database()
+        async with connection(self.dsn) as conn:
+            await conn.execute("""
+                INSERT INTO notes(owner_id, kind, value, status)
+                SELECT '1', 'text', i::text,
+                       (ARRAY['queued','processing','ready','failed'])[1 + i % 4]
+                FROM generate_series(1,55) AS i;
+                INSERT INTO notes(owner_id, kind, value) VALUES ('2','text','private')
+            """)
+        async with db.export_notes("1") as rows:
+            first = await anext(rows)
+            async with connection(self.dsn) as conn:
+                await conn.execute("""
+                    DELETE FROM notes WHERE owner_id='1' AND value='55';
+                    UPDATE notes SET value='changed' WHERE owner_id='1' AND value='42';
+                    INSERT INTO notes(owner_id, kind, value) VALUES ('1','text','later')
+                """)
+            exported = [first] + [row async for row in rows]
+        assert [row["value"] for row in exported] == [str(i) for i in range(1, 56)]
+        assert "claim_token" not in exported[0].keys()
+        assert {row["status"] for row in exported} == {
+            "queued",
+            "processing",
+            "ready",
+            "failed",
+        }
+
+        with TestClient(web.app) as client:
+            response = client.get("/api/export/json", auth=("2", "second"))
+            assert response.status_code == 200
+            assert [note["value"] for note in response.json()] == ["private"]
+            response = client.get("/api/export/md", auth=("1", "first"))
+            assert response.status_code == 200
+            assert response.text.count("## Note ") == 55
+            assert "changed" in response.text and "private" not in response.text
