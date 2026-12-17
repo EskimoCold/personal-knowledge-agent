@@ -1,6 +1,18 @@
 # Personal Knowledge Agent
 
-University information security project. Save notes and links from a browser or Telegram, process them in a worker, and search the results.
+University information security project. Save notes, articles and YouTube links from a browser or Telegram, process them in a worker, and search the results.
+
+Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
+
+## Documents and exports
+
+Open **Import a document** in the notebook to save a UTF-8 Markdown file, a PDF with selectable text, or a Word (.docx) file. Each file becomes one editable note with its filename and extracted text. The limits are 8 MiB per file and 100,000 extracted characters. Word imports include paragraphs and tables from the document body. The notebook keeps the extracted text. Scanned PDFs require an OCR step before upload.
+
+Use **Export all notes** below the results to download your full collection as JSON or Markdown. Both downloads include note contents, tags, and saved photos across all processing states.
+
+## Article privacy
+
+The worker first fetches articles directly. By default, if the page has no readable text or is not HTML, it sends the final URL (including query and fragment) to Keenable for extraction. Set `KEENABLE_ENABLED=false` in `.env` and recreate the worker to disable this fallback. Unreadable pages then fail locally. Normal article fetching still contacts the destination.
 
 ## Local photo and semantic search
 
@@ -18,6 +30,18 @@ docker compose --profile embeddings up --build -d
 The first command downloads the pinned EmbeddingGemma 2 weights into a persistent volume and waits for the model to load. Open the web app at `http://127.0.0.1:8000` to save a note or upload a JPEG or PNG up to 8 MiB and 16 megapixels. After the worker marks the note ready, choose **Meaning** search to find it by meaning or visual details. Notes indexed with a different embedding model remain available through keyword search.
 
 Meaning search retrieves a shortlist from Postgres. The worker's local Qwen model reranks up to 12 matches using their saved text and can answer a question with links to supporting notes. Photos without searchable text keep their vector ranking. When the model is busy or unavailable, search shows the original vector matches. By default, the worker shares one loaded model with note summarization. Its HTTP endpoint is for trusted Compose services on the project network, and Compose leaves the worker port unpublished.
+
+### Article summaries
+
+`MODEL_PATH` writes final summaries and assigns tags. By default it also summarizes each article section. Set `CHUNK_MODEL_PATH=/models/another.gguf` to use a second local model for sections of articles and oversized notes. Short text notes go straight to the final model. Both files need compatible chat templates and use the same context size and GPU settings. Each distinct file stays loaded, so allow memory for both.
+
+### Search models
+
+Leave `SEARCH_RERANKER_MODEL_PATH` and `SEARCH_ANSWER_MODEL_PATH` blank for a single call to `MODEL_PATH`. Setting either path splits search into ranking followed by a cited answer. Each unset role uses `MODEL_PATH`. Use a chat GGUF that can follow JSON instructions. Files can be shared across roles. The worker serializes inference and keeps each distinct file in memory.
+
+Semantic search has 30 seconds for embedding, retrieval, ranking and answering. Failed ranking keeps the vector order. If only answering fails, the validated ranking remains available. Photos without text stay in their original positions.
+
+To compare models, install the `local-model` extra, export `MODEL_PATH` and `SEARCH_RERANKER_MODEL_PATH`, then run `python -m benchmarks.search`. The [sample results](benchmarks/search.md) cover the worker endpoint.
 
 ### NVIDIA GPU
 

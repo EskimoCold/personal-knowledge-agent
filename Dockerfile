@@ -17,7 +17,7 @@ USER 10001:10001
 FROM base AS app
 ENV CMAKE_ARGS="-DGGML_NATIVE=OFF" CMAKE_BUILD_PARALLEL_LEVEL=2
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake poppler-utils util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN uv sync --locked --no-dev --extra local-model
