@@ -1,7 +1,7 @@
 import asyncio
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import structlog
 import uvicorn
@@ -11,7 +11,7 @@ from app.notes.models import Job, NoteInput, ProcessedNote
 from app.processing.embeddings import Embedder, EmbeddingError, open_embedder
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
-from app.processing.processor import extract_text, process
+from app.processing.processor import extract_source, process
 from app.processing.search_service import create_search_app
 from app.processing.summarizer import open_summarizer
 from app.processing.webpage.fetcher import PageFetcher
@@ -21,6 +21,10 @@ logger = structlog.get_logger(__name__)
 PROCESSING_TIMEOUT_SECONDS = 150
 EMBEDDING_TIMEOUT_SECONDS = 30
 LEASE_RENEWAL_SECONDS = 60
+
+
+class _ClaimLost(Exception):
+    """The note was edited, deleted or claimed by another worker."""
 
 
 async def run_once(
@@ -37,27 +41,30 @@ async def run_once(
         started = time.perf_counter()
         logger.info("job_started")
         try:
-            async with asyncio.TaskGroup() as group:
-                renewal = group.create_task(_renew_lease(db, job))
-                try:
-                    result, error, embedding = await _process_job(
-                        db, job, embedder, fetcher, summarizer
-                    )
-                finally:
-                    renewal.cancel()
-            saved = await db.finish_job(job, result, error=error, embedding=embedding)
+            with suppress(_ClaimLost):
+                async with asyncio.TaskGroup() as group:
+                    renewal = group.create_task(_renew_lease(db, job))
+                    try:
+                        result, error, embedding = await _process_job(
+                            db, job, embedder, fetcher, summarizer
+                        )
+                    finally:
+                        renewal.cancel()
+                saved = await db.finish_job(
+                    job, result, error=error, embedding=embedding
+                )
+                logger.info(
+                    "job_finished",
+                    status="failed" if error else "ready",
+                    persisted=bool(saved),
+                    duration_seconds=round(time.perf_counter() - started, 3),
+                )
         except asyncio.CancelledError:
             logger.warning("job_cancelled")
             raise
         except Exception as exc:
             logger.error("job_aborted", error_type=type(exc).__name__)
             raise
-        logger.info(
-            "job_finished",
-            status="failed" if error else "ready",
-            persisted=bool(saved),
-            duration_seconds=round(time.perf_counter() - started, 3),
-        )
     return True
 
 
@@ -65,8 +72,8 @@ async def _renew_lease(db: Postgres, job: Job) -> None:
     while True:
         await asyncio.sleep(LEASE_RENEWAL_SECONDS)
         if not await db.renew_job(job):
-            logger.error("job_lease_lost")
-            raise RuntimeError("The worker lost its job claim.")
+            logger.info("job_lease_lost")
+            raise _ClaimLost()
         logger.info("job_lease_renewed")
 
 
@@ -78,11 +85,11 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
         logger.info("source_extraction_started")
         note = NoteInput(job.kind, job.value)
         async with asyncio.timeout(PROCESSING_TIMEOUT_SECONDS):
-            text = await extract_text(note, fetcher)
+            text, title = await extract_source(note, fetcher)
         logger.info("source_extracted", source_characters=len(text))
         stage = "source_checkpoint"
-        if not await db.renew_job(job, text=text):
-            raise RuntimeError("The worker lost its job claim.")
+        if not await db.renew_job(job, text=text, page_title=title):
+            raise _ClaimLost()
         stage = "generation"
         image = job.image if job.kind == "image" else None
         if job.kind == "image" and (not image or embedder is None):
@@ -109,6 +116,8 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
                 logger.warning("embedding_failed")
                 if image:
                     return None, "Photo embedding is unavailable.", None
+    except _ClaimLost:
+        raise
     except TimeoutError:
         logger.error("job_processing_failed", stage=stage, reason="timed_out")
         return None, "Note processing timed out.", None
