@@ -9,8 +9,11 @@ class WebpageConfig:
     max_redirects: int = 5
     max_bytes: int = 5_000_000
     retries: int = 2
+    keenable_enabled: bool = True
 
     def __post_init__(self) -> None:
+        if type(self.keenable_enabled) is not bool:
+            raise ValueError("KEENABLE_ENABLED must be true or false.")
         if (
             not math.isfinite(self.timeout_seconds)
             or not 0 < self.timeout_seconds <= 30
@@ -30,12 +33,16 @@ class WebpageConfig:
 
     @classmethod
     def from_env(cls) -> "WebpageConfig":
+        enabled = os.environ.get("KEENABLE_ENABLED", "true").strip().lower()
+        if enabled not in {"true", "false"}:
+            raise ValueError("KEENABLE_ENABLED must be true or false.")
         try:
             return cls(
                 float(os.environ.get("PAGE_FETCH_TIMEOUT_SECONDS", "30")),
                 int(os.environ.get("PAGE_FETCH_MAX_REDIRECTS", "5")),
                 int(os.environ.get("PAGE_FETCH_MAX_BYTES", "5000000")),
                 int(os.environ.get("PAGE_FETCH_RETRIES", "2")),
+                keenable_enabled=enabled == "true",
             )
         except (ValueError, OverflowError):
             raise ValueError(

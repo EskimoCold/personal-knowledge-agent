@@ -26,10 +26,13 @@ FROM base AS app
 COPY --from=speech /build/bin/whisper-cli /usr/local/bin/
 ENV CMAKE_ARGS="-DGGML_NATIVE=OFF" CMAKE_BUILD_PARALLEL_LEVEL=2
 
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg \
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake ffmpeg poppler-utils util-linux \
     && rm -rf /var/lib/apt/lists/*
 
 RUN uv sync --locked --no-dev --extra local-model
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    tesseract-ocr tesseract-ocr-eng tesseract-ocr-rus \
+    && rm -rf /var/lib/apt/lists/*
 COPY app ./app
 COPY alembic.ini ./
 COPY migrations ./migrations

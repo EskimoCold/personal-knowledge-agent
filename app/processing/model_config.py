@@ -14,6 +14,7 @@ class ModelConfig:
     top_k: int = 20
     min_p: float = 0
     stop: tuple[str, ...] = ("<|im_end|>", "<|endoftext|>")
+    chunk_model_path: str = ""
 
     def __post_init__(self) -> None:
         if type(self.context_size) is not int or self.context_size < 1024:
@@ -33,6 +34,7 @@ class ModelConfig:
         try:
             return cls(
                 model_path=os.environ.get("MODEL_PATH", "").strip(),
+                chunk_model_path=os.environ.get("CHUNK_MODEL_PATH", "").strip(),
                 context_size=int(os.environ.get("MODEL_CONTEXT_SIZE", "4096")),
                 gpu_layers=int(os.environ.get("MODEL_GPU_LAYERS", "0")),
             )

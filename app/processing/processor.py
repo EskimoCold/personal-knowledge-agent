@@ -1,14 +1,18 @@
 from functools import partial
 
-from app.notes.models import NoteInput, ProcessedNote
+import httpx
+
+from app.notes.models import NoteInput, ProcessedNote, usable_title
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import NoteSummarizer, run_native
 from app.processing.webpage.exceptions import PageError
 from app.processing.webpage.fetcher import PageFetcher
+from app.processing.webpage.youtube import video_id
 
 
-async def extract_text(note: NoteInput, fetcher: PageFetcher | None = None) -> str:
-    text = note.value
+async def extract_source(
+    note: NoteInput, fetcher: PageFetcher | None = None
+) -> tuple[str, str | None]:
     if note.kind == "url":
         try:
             if fetcher is None:
@@ -18,9 +22,9 @@ async def extract_text(note: NoteInput, fetcher: PageFetcher | None = None) -> s
                 page = await fetcher.fetch(note.value)
         except PageError as exc:
             raise ProcessingError(str(exc)) from None
-        text = page.text
+        return page.text, usable_title(page.title)
 
-    return text
+    return note.value, None
 
 
 async def process(
@@ -30,9 +34,13 @@ async def process(
     *,
     extracted_text: str | None = None,
 ) -> ProcessedNote:
-    text = (
-        await extract_text(note, fetcher) if extracted_text is None else extracted_text
-    )
+    if extracted_text is None:
+        text, _ = await extract_source(note, fetcher)
+    else:
+        text = extracted_text
+    if note.kind == "url" and video_id(httpx.URL(note.value)):
+        # A title alone cannot support a summary of the video.
+        return ProcessedNote(text=text, summary=None, tags=[])
     if summarizer is None:
         raise ProcessingError("Local summarizer is not configured.")
     options = {"article": True} if note.kind == "url" else {}
