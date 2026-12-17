@@ -15,6 +15,7 @@ from app.processing.webpage.exceptions import PageError, RetryablePageError
 from app.processing.webpage.extractor import extract_article
 from app.processing.webpage.models import ExtractionResult
 from app.processing.webpage.transport import PublicPageTransport
+from app.processing.webpage.youtube import fetch_video, video_id
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,8 @@ class PageFetcher:
 
     async def fetch(self, value: str) -> ExtractionResult:
         try:
+            if identifier := video_id(self._validate_url(value)):
+                return await fetch_video(self, identifier)
             body, encoding, final_url = await self._with_retries(self._attempt, value)
             if body is not None:
                 try:
@@ -50,7 +53,10 @@ class PageFetcher:
                         str(final_url.copy_with(fragment=None)),
                     )
                 except PageError:
-                    pass
+                    if not self.settings.keenable_enabled:
+                        raise
+            elif not self.settings.keenable_enabled:
+                raise PageError("Local article extraction requires HTML or XHTML.")
             self.client.cookies.clear()
             return await self._with_retries(self._keenable, str(final_url))
         finally:

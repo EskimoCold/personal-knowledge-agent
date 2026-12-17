@@ -158,6 +158,35 @@ async def test_open_rechecks_dns_for_redirect_and_reconnect(network, response):
 
 
 class TestFetch:
+    @pytest.mark.parametrize(
+        "response",
+        [
+            html_response(b"<html><script>load()</script></html>"),
+            httpx.Response(200, headers={"Content-Type": "application/pdf"}),
+            httpx.Response(200),
+        ],
+    )
+    async def test_disabled_fallback_never_forwards_url(self, monkeypatch, response):
+        monkeypatch.setenv("KEENABLE_ENABLED", "false")
+        requests = []
+
+        def respond(request):
+            requests.append(request.url.host)
+            if len(requests) == 1:
+                return httpx.Response(
+                    302, headers={"Location": "https://target.test/x"}
+                )
+            return response
+
+        monkeypatch.setattr(
+            "app.processing.webpage.fetcher.PublicPageTransport",
+            lambda: httpx.MockTransport(respond),
+        )
+        async with PageFetcher.open() as fetcher:
+            with pytest.raises(PageError):
+                await fetcher.fetch("https://article.test/?private=1#/secret")
+        assert requests == ["article.test", "target.test"]
+
     async def fetch(self, handler, url="https://article.test/start", **settings):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(handler), trust_env=False
@@ -478,6 +507,12 @@ class TestFetch:
 
 
 class TestConfiguration:
+    @pytest.mark.parametrize("value", ["", "nope", "flase"])
+    def test_invalid_fallback_flag(self, monkeypatch, value):
+        monkeypatch.setenv("KEENABLE_ENABLED", value)
+        with pytest.raises(ValueError, match="KEENABLE_ENABLED"):
+            WebpageConfig.from_env()
+
     async def test_environment_config_and_limits(self):
         with patch.dict(
             os.environ,
