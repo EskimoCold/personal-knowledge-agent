@@ -389,6 +389,54 @@ class TestPostgresIntegration:
         assert "public webpage" in note.error
         assert note.summary is None
 
+    @pytest.mark.parametrize("caption", ["", "My caption"])
+    async def test_search_photo_text_and_original_image(self, monkeypatch, caption):
+        from app.processing.exceptions import ProcessingError
+
+        db = await self.start_database()
+        monkeypatch.setenv("LOCAL_EMBEDDINGS_URL", "http://embeddings/v1/embeddings")
+        image = BytesIO()
+        Image.new("RGB", (10, 10), "red").save(image, "PNG")
+        data = image.getvalue()
+        with TestClient(web.app) as client:
+            response = client.post(
+                "/api/photos",
+                auth=("1", "first"),
+                files={"photo": ("image.png", data, "image/png")},
+                data={"caption": caption},
+                headers={"X-PKA-Upload": "1"},
+            )
+        assert response.status_code == 201
+        note_id = response.json()["id"]
+        monkeypatch.setenv("PHOTO_OCR_LANGUAGES", "eng")
+        monkeypatch.setattr(
+            "app.processing.photo_text._recognize",
+            AsyncMock(return_value="Meeting room 621"),
+        )
+        monkeypatch.setattr(
+            "app.processing.photo_text._describe",
+            AsyncMock(return_value="Scarlet square"),
+        )
+        vector = Embedding("photo", [1.0, 0.0])
+        embedder = SimpleNamespace(embed=AsyncMock(return_value=vector))
+        if not caption:
+            self.summarizer.summarize.side_effect = ProcessingError("Unavailable.")
+        assert await self.run_job(db, embedder)
+        assert embedder.embed.await_args.kwargs["image"] == data
+        assert await db.get_photo("1", note_id) == (data, "image/png")
+        [found] = await db.search_similar("1", vector)
+        assert found.id == note_id and found.value == caption
+        for phrase in ("Meeting room 621", "Scarlet square"):
+            assert [found.id] == [note.id for note in await db.list_notes("1", phrase)]
+            assert not await db.list_notes("2", phrase)
+        with TestClient(web.app) as client:
+            detail = client.get(f"/notes/{note_id}", auth=("1", "first")).text
+        fields, _, editor = detail.partition('<details class="edit-note">')
+        assert "Meeting room 621" in fields and "Scarlet square" in fields
+        assert f"{caption}</textarea>" in editor
+        if caption:
+            assert fields.count(caption) == 1
+
     async def test_claim_covers_fetch_retries_and_optional_embedding_budget(self):
         db = await self.start_database()
         note_id = await db.enqueue("1", NoteInput("url", "https://article.test/garden"))
