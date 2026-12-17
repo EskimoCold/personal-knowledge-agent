@@ -1,4 +1,5 @@
 import asyncio
+import math
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from pydantic import ValidationError
 
 from app.processing.exceptions import SearchUnavailable
 from app.processing.search import SearchRequest, SearchResult
-from app.processing.search_config import SEARCH_TIMEOUT_SECONDS
+from app.processing.search_config import SEARCH_BUDGET_HEADER, SEARCH_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -17,11 +18,21 @@ class SearchClient:
     client: httpx.AsyncClient
     url: httpx.URL
 
-    async def search(self, request: SearchRequest) -> SearchResult:
+    async def search(
+        self, request: SearchRequest, *, budget: float | None = None
+    ) -> SearchResult:
+        headers = {}
+        timeout = SEARCH_TIMEOUT_SECONDS + 2
+        if budget is not None:
+            if not math.isfinite(budget) or budget <= 0:
+                raise SearchUnavailable("Search inference is unavailable.")
+            headers[SEARCH_BUDGET_HEADER] = str(budget)
+            timeout = budget
         try:
-            # Give the worker's generation deadline time to return an error.
-            async with asyncio.timeout(SEARCH_TIMEOUT_SECONDS + 2):
-                response = await self.client.post(self.url, json=request.model_dump())
+            async with asyncio.timeout(timeout):
+                response = await self.client.post(
+                    self.url, json=request.model_dump(), headers=headers
+                )
                 response.raise_for_status()
             result = SearchResult.model_validate_json(response.content)
             if not set(result.ranked_ids).issubset(
