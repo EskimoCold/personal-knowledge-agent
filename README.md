@@ -4,6 +4,16 @@ University information security project. Save notes, articles and YouTube links 
 
 Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
 
+## Documents and exports
+
+Open **Import a document** in the notebook to save a UTF-8 Markdown file, a PDF with selectable text, or a Word (.docx) file. Each file becomes one editable note with its filename and extracted text. The limits are 8 MiB per file and 100,000 extracted characters. Word imports include paragraphs and tables from the document body. The notebook keeps the extracted text. Scanned PDFs require an OCR step before upload.
+
+Use **Export all notes** below the results to download your full collection as JSON or Markdown. Both downloads include note contents, tags, and saved photos across all processing states.
+
+## Article privacy
+
+The worker first fetches articles directly. By default, if the page has no readable text or is not HTML, it sends the final URL (including query and fragment) to Keenable for extraction. Set `KEENABLE_ENABLED=false` in `.env` and recreate the worker to disable this fallback. Unreadable pages then fail locally. Normal article fetching still contacts the destination.
+
 ## Local photo and semantic search
 
 Copy `.env.example` to `.env`, configure `PKA_WEB_USERS`, and put the Qwen GGUF file named by `MODEL_PATH` in `./models`. Set `LOCAL_EMBEDDINGS_URL=http://embeddings:8000/v1/embeddings` and leave the other `EMBEDDINGS_*` settings empty.
