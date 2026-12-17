@@ -1,3 +1,5 @@
+import asyncio
+import json
 import re
 from contextlib import asynccontextmanager
 from html import unescape
@@ -5,6 +7,7 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -13,8 +16,12 @@ from PIL import Image
 from app.intake import web
 from app.notes.models import Note
 from app.processing.exceptions import SearchUnavailable
+from app.processing.inference import LocalInference
+from app.processing.model_config import ModelConfig
 from app.processing.search import SearchResult
+from app.processing.search_client import SearchClient
 from app.processing.search_config import MAX_SEARCH_CANDIDATES, MAX_SOURCE_CHARS
+from app.processing.search_service import create_search_app
 
 
 class TestWeb:
@@ -351,6 +358,107 @@ class TestWeb:
         assert re.findall(r'href="/notes/(\d+)"', response.text) == ["31", "42", "23"]
         request = self.search_client.search.await_args.args[0]
         assert [candidate.id for candidate in request.candidates] == [23, 31]
+
+    @pytest.mark.parametrize("slow_rank", [False, True])
+    def test_search_endpoint_preserves_safe_order_on_stage_failure(
+        self, monkeypatch, slow_rank
+    ):
+        self.embedder = SimpleNamespace(embed=AsyncMock(), supports_images=True)
+        notes = [
+            Note(23, "text", "First", "ready", None, None, [], None, 0.1),
+            Note(42, "image", "", "ready", None, None, [], None, 0.2),
+            Note(31, "text", "Second", "ready", None, None, [], None, 0.3),
+            Note(79, "text", "Third", "ready", None, None, [], None, 0.4),
+        ]
+        foreign = Note(99, "text", "Private", "ready", None, None, [], None, 0.0)
+        self.db.search_similar.side_effect = lambda owner, *args, **kw: (
+            notes if owner == "101" else [foreign]
+        )
+        prompts = []
+
+        def model(result):
+            def complete(tokens, grammar, *, stop_event):
+                prompts.append(json.loads(bytes(tokens))["notes"])
+                if slow_rank:
+                    assert stop_event.wait(1)
+                return {
+                    "choices": [{"text": json.dumps(result), "finish_reason": "stop"}]
+                }
+
+            return SimpleNamespace(
+                config=ModelConfig(),
+                chat_tokens=lambda system, content: list(content.encode()),
+                complete=complete,
+            )
+
+        inference = LocalInference(
+            model({"answer": "Invalid source", "citations": [99]}),
+            reranker=model({"ranked_ids": [3, 1, 2]}),
+        )
+        service = create_search_app(None)
+        monkeypatch.setattr("app.processing.search._search_grammar", lambda *args: None)
+        monkeypatch.setattr(web, "SEARCH_TIMEOUT_SECONDS", 0.5)
+
+        async def endpoint(scope, receive, send):
+            scope["state"] = {"inference": inference}
+            await service(scope, receive, send)
+
+        @asynccontextmanager
+        async def open_client():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=endpoint)
+            ) as client:
+                yield SearchClient(client, httpx.URL("http://worker/search"))
+
+        monkeypatch.setattr(web, "open_search_client", open_client)
+        with TestClient(web.app) as client:
+            response = client.get("/?q=query&mode=semantic&k=2", auth=self.auth)
+        assert response.status_code == 200
+        assert re.findall(r'href="/notes/(\d+)"', response.text) == [
+            "23" if slow_rank else "79",
+            "42",
+        ]
+        assert "Invalid source" not in response.text
+        assert "Private" not in response.text
+        contents = [[row["text"] for row in prompt] for prompt in prompts]
+        assert contents[0] == ["First", "Second", "Third"]
+        if not slow_rank:
+            assert contents[1] == ["Third", "First", "Second"]
+
+    def test_semantic_deadline_includes_embedding(self, monkeypatch):
+        async def stalled(query):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(web, "SEARCH_TIMEOUT_SECONDS", 0.02)
+        self.embedder = SimpleNamespace(embed=stalled)
+        with TestClient(web.app) as client:
+            response = client.get("/?q=query&mode=semantic", auth=self.auth)
+        assert "Semantic search is unavailable." in response.text
+        self.db.search_similar.assert_not_awaited()
+
+    def test_deadline_does_not_wait_for_canceled_database_cleanup(self, monkeypatch):
+        from threading import Event
+
+        release, finished = Event(), Event()
+
+        async def stalled(*args, **kwargs):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.to_thread(release.wait, 2)
+                finished.set()
+
+        monkeypatch.setattr(web, "SEARCH_TIMEOUT_SECONDS", 0.05)
+        self.embedder = SimpleNamespace(embed=AsyncMock())
+        self.db.search_similar.side_effect = stalled
+        with TestClient(web.app) as client:
+            try:
+                response = client.get("/?q=query&mode=semantic", auth=self.auth)
+                assert "Semantic search is unavailable." in response.text
+                assert not finished.is_set()
+            finally:
+                release.set()
+        assert finished.is_set()
 
     def test_unavailable_llm_search_preserves_vector_results(self):
         self.embedder = SimpleNamespace(embed=AsyncMock())

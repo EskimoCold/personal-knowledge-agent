@@ -19,6 +19,14 @@ Meaning search retrieves a shortlist from Postgres. The worker's local Qwen mode
 
 `MODEL_PATH` writes final summaries and assigns tags. By default it also summarizes each article section. Set `CHUNK_MODEL_PATH=/models/another.gguf` to use a second local model for sections of articles and oversized notes. Short text notes go straight to the final model. Both files need compatible chat templates and use the same context size and GPU settings. Each distinct file stays loaded, so allow memory for both.
 
+### Search models
+
+Leave `SEARCH_RERANKER_MODEL_PATH` and `SEARCH_ANSWER_MODEL_PATH` blank for a single call to `MODEL_PATH`. Setting either path splits search into ranking followed by a cited answer. Each unset role uses `MODEL_PATH`. Use a chat GGUF that can follow JSON instructions. Files can be shared across roles. The worker serializes inference and keeps each distinct file in memory.
+
+Semantic search has 30 seconds for embedding, retrieval, ranking and answering. Failed ranking keeps the vector order. If only answering fails, the validated ranking remains available. Photos without text stay in their original positions.
+
+To compare models, install the `local-model` extra, export `MODEL_PATH` and `SEARCH_RERANKER_MODEL_PATH`, then run `python -m benchmarks.search`. The [sample results](benchmarks/search.md) cover the worker endpoint.
+
 ### NVIDIA GPU
 
 On a host with a compatible NVIDIA driver and [NVIDIA Container Toolkit](https://docs.docker.com/engine/containers/gpu/), use the GPU override:

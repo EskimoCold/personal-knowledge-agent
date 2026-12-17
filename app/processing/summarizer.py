@@ -282,13 +282,16 @@ def open_models(config: ModelConfig | None = None) -> Iterator[ModelLoader]:
 
 @contextmanager
 def open_summarizer(config: ModelConfig | None = None) -> Iterator[Summarizer]:
-    config = config if config is not None else ModelConfig.from_env()
     with open_models(config) as get_model:
-        summarizer = get_model()
-        chunk_model = get_model(config.chunk_model_path)
-        if chunk_model is not summarizer:
-            summarizer.chunk_model = chunk_model
-        yield summarizer
+        yield summary_models(get_model)
+
+
+def summary_models(get_model: ModelLoader) -> Summarizer:
+    summarizer = get_model()
+    chunk_model = get_model(summarizer.config.chunk_model_path)
+    if chunk_model is not summarizer:
+        summarizer.chunk_model = chunk_model
+    return summarizer
 
 
 @contextmanager
