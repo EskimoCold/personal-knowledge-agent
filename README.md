@@ -2,7 +2,15 @@
 
 University information security project. Save notes, articles and YouTube links from a browser or Telegram, process them in a worker, and search the results.
 
-Save a standalone YouTube watch, Shorts or youtu.be link. The worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
+Write a note or paste a link in the web app or Telegram. In a message like `Read this https://example.org/article`, the worker fetches the first HTTP(S) link and keeps the full message. Repeating the same link message reuses the saved note. Different comments on the same link stay separate. Links inside imported documents and media captions stay in the text.
+
+For YouTube watch, Shorts or youtu.be links, the worker looks up the title through YouTube oEmbed using just the video ID. The original link stays in the note, including any timestamp. Keyword search indexes the title and link, and semantic search uses the title when configured. The worker skips video downloads, transcripts and generated summaries. If metadata is unavailable, the note retains the link and shows the error.
+
+## Finding notes
+
+**Keyword** search matches words in any order. Titles, filenames and tags carry more weight than summaries and body text. Literal fragments still find partial names and URLs. Use **Previous** and **Next** to browse keyword results or recent notes in pages of 50. **Filter by tag** accepts one exact generated or custom tag, ignores case and works with either search mode and the save date filters.
+
+The Alembic upgrade builds full-text, trigram and tag indexes for existing notes. PostgreSQL needs the `pg_trgm` extension, available in the Compose database image. Allow time and disk space to build the indexes before starting the updated services.
 
 ## Documents and exports
 
@@ -29,7 +37,9 @@ docker compose --profile embeddings up --build -d
 
 The first command downloads the pinned EmbeddingGemma 2 weights into a persistent volume and waits for the model to load. Open the web app at `http://127.0.0.1:8000` to save a note or upload a JPEG or PNG up to 8 MiB and 16 megapixels. After the worker marks the note ready, choose **Meaning** search to find it by meaning or visual details. Notes indexed with a different embedding model remain available through keyword search.
 
-Meaning search retrieves a shortlist from Postgres. The worker's local Qwen model reranks up to 12 matches using their saved text and can answer a question with links to supporting notes. Photos without searchable text keep their vector ranking. When the model is busy or unavailable, search shows the original vector matches. By default, the worker shares one loaded model with note summarization. Its HTTP endpoint is for trusted Compose services on the project network, and Compose leaves the worker port unpublished.
+For new and edited text notes, documents and articles, the worker embeds the summary and overlapping passages of the source. **The configured embedding endpoint receives the source text**, including when using an external OpenAI-compatible provider. Long documents take more requests and storage. Existing notes keep their previous vectors. If passage indexing fails or exceeds ten minutes, the summary vector remains usable.
+
+Meaning search ranks each note once by its closest vector. The worker's local Qwen model reranks up to 12 matches using the matching passage when available and can answer a question with links to supporting notes. Photos without searchable text keep their vector ranking. When the model is busy or unavailable, search shows the original vector matches. By default, the worker shares one loaded model with note summarization. Its HTTP endpoint is for trusted Compose services on the project network, and Compose leaves the worker port unpublished.
 
 ### Article summaries
 

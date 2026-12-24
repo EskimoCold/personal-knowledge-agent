@@ -2,9 +2,11 @@ import asyncio
 import base64
 import json
 import os
+import re
 import sys
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime
+from html import unescape
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +23,11 @@ from PIL import Image, ImageDraw
 from app.intake import web
 from app.intake.telegram import handle_update
 from app.notes.models import Embedding, Job, NoteInput, ProcessedNote
-from app.processing.embeddings import EMBEDDINGGEMMA_MODEL, open_embedder
+from app.processing.embeddings import (
+    EMBEDDINGGEMMA_MODEL,
+    EmbeddingError,
+    open_embedder,
+)
 from app.processing.model_config import ModelConfig
 from app.processing.processor import process
 from app.processing.summarizer import open_summarizer
@@ -249,9 +255,10 @@ class TestPostgresIntegration:
             assert client.get("/api/export/json", auth=other).json() == []
             assert "saffron notebook" in client.get("/api/export/md", auth=owner).text
 
-    async def test_youtube_title_is_searchable_with_original_link(self):
+    @pytest.mark.parametrize("prefix", ["", "Watch later "])
+    async def test_youtube_title_is_searchable_with_original_link(self, prefix):
         db = await self.start_database()
-        url = "https://youtu.be/QwErTy-_123?t=13"
+        url = prefix + "https://youtu.be/QwErTy-_123?t=13"
         with TestClient(web.app) as client:
             response = client.post(
                 "/api/notes", auth=("1", "first"), json={"value": url}
@@ -333,6 +340,70 @@ class TestPostgresIntegration:
         matches = await db.list_notes("1", "EXAMPLE.ORG")
         assert [note.id for note in matches] == [pending, failed]
         assert await db.list_notes("2", "example.org") == []
+
+    async def test_mixed_link_capture_edit_and_export(self):
+        db = await self.start_database()
+        owner = ("1", "first")
+        message = "Посмотри (https://article.test/garden)."
+        with TestClient(web.app) as client:
+            response = client.post("/api/notes", auth=owner, json={"value": message})
+            note_id = response.json()["id"]
+            assert await self.run_job(db, fetcher=self.fetcher)
+            [note] = await db.list_notes("1", "посмотри vegetables")
+            assert note.id == note_id and note.value == message
+            assert note.kind == "url" and "fresh vegetables" in note.text
+            assert (
+                client.get("/api/export/json", auth=owner).json()[0]["value"] == message
+            )
+            assert not await db.list_notes("2", "посмотри")
+            edited = "Later https://article.test/garden"
+            assert await db.edit_note("1", note_id, edited)
+            assert await self.run_job(db, fetcher=self.fetcher)
+            [note] = await db.list_notes("1", "Later vegetables")
+            assert note.id == note_id and note.value == edited and note.kind == "url"
+
+    async def test_keyword_migration_ranking_and_filtered_pages(self):
+        await self.upgrade_database("008_bookmark_title")
+        async with connection(self.dsn) as conn:
+            await conn.execute("""
+                INSERT INTO notes(owner_id,kind,value,status,page_title,tags,saved_at) VALUES
+                ('1','url','https://a.test/abc%_','ready','Green garden','{Seeds}','2026-12-01'),
+                ('2','url','https://b.test','ready','Green garden','{Seeds}','2026-12-01');
+                INSERT INTO notes(owner_id,kind,value,status,custom_tags,saved_at)
+                SELECT '1','text','garden plot ' || i || ' green','ready','{seeds}','2026-12-01'
+                FROM generate_series(1,51) i
+            """)
+        db = await self.start_database()
+        assert [n.id for n in await db.list_notes("1", "%_")] == [1]
+        assert not await db.list_notes("1", tag="seed")
+        assert not await db.list_notes("1", tag="green")
+        owner = ("1", "first")
+        params = {
+            "q": "green garden",
+            "tag": "SEEDS",
+            "from": "2026-12-01",
+            "through": "2026-12-01",
+            "tz": "Europe/Moscow",
+            "mode": "keyword",
+        }
+        with TestClient(web.app) as client:
+            first = client.get("/", auth=owner, params=params)
+            ids = re.findall(r'href="/notes/(\d+)', first.text)
+            assert ids == ["1", *map(str, range(53, 4, -1))]
+            link = unescape(re.search(r'rel="next" href="([^"]+)"', first.text)[1])
+            assert dict(httpx.URL(link).params).items() >= params.items()
+            second = client.get(link, auth=owner)
+            assert re.findall(r'href="/notes/(\d+)', second.text) == ["4", "3"]
+            assert 'rel="next"' not in second.text
+            back = unescape(re.search(r'rel="prev" href="([^"]+)"', second.text)[1])
+            assert client.get(back, auth=owner).text == first.text
+            assert client.get("/", auth=owner, params={"page": 0}).status_code == 422
+            assert client.get("/", auth=owner, params={"tag": "\0"}).status_code == 422
+        assert await db.change_tag("1", 3, "seeds", "remove")
+        assert [n.id for n in await db.list_notes("1", tag="seeds", offset=50)] == [1]
+        for value in ("C++ language", "C language"):
+            await db.enqueue("1", NoteInput.from_document("notes.md", value))
+        assert (await db.list_notes("1", "C++"))[0].value == "C++ language"
 
     async def test_deduplication_and_recovery_from_an_expired_claim(self):
         db = await self.start_database()
@@ -647,6 +718,8 @@ class TestPostgresIntegration:
         embedder = AsyncMock()
         embedder.embed.side_effect = [
             Embedding("old", [1.0, 0.0]),
+            Embedding("old", [1.0, 0.0]),
+            Embedding("new", [0.0, 1.0]),
             Embedding("new", [0.0, 1.0]),
         ]
         assert await self.run_job(db, embedder)
@@ -654,7 +727,8 @@ class TestPostgresIntegration:
         assert await db.edit_note("1", note_id, "Updated text")
         assert await self.run_job(db, embedder)
         assert not await self.run_job(db, embedder)
-        embedder.embed.assert_awaited_with("UPDATED TEXT", document=True)
+        embedder.embed.assert_any_await("UPDATED TEXT", document=True)
+        embedder.embed.assert_awaited_with("Updated text", document=True)
         (note,) = await db.search_similar("1", Embedding("new", [0.0, 1.0]))
         assert note.summary == "UPDATED TEXT" and note.tags == ["updated text"]
         assert note.custom_tags == ["Manual"]
@@ -735,7 +809,14 @@ class TestPostgresIntegration:
         assert await db.enqueue("1", item) == ids[0]["id"]
         assert len(await db.list_notes("1")) == 2
 
-    async def test_telegram_intake_is_searchable_in_web(self):
+    @pytest.mark.parametrize(
+        ("suffix", "query"),
+        [
+            ("", "Сохранено"),
+            (" https://article.test/garden", "Сохранено vegetables"),
+        ],
+    )
+    async def test_telegram_intake_is_searchable_in_web(self, suffix, query):
         db = await self.start_database()
 
         def respond(request):
@@ -747,7 +828,7 @@ class TestPostgresIntegration:
                 "message_id": 42,
                 "chat": {"id": 1, "type": "private"},
                 "from": {"id": 1},
-                "text": "Сохранено через Telegram",
+                "text": "Сохранено через Telegram" + suffix,
             },
         }
         async with httpx.AsyncClient(
@@ -757,9 +838,10 @@ class TestPostgresIntegration:
             await handle_update(client, db, {1}, update)
 
         [note] = await db.list_notes("1")
-        assert await self.run_job(db)
+        assert note.value == update["message"]["text"]
+        assert await self.run_job(db, fetcher=self.fetcher)
         with TestClient(web.app) as client:
-            response = client.get("/", auth=("1", "first"), params={"q": "Сохранено"})
+            response = client.get("/", auth=("1", "first"), params={"q": query})
             assert f"/notes/{note.id}" in response.text
 
     @pytest.mark.parametrize("caption", ["", "Photo from my trip"])
@@ -802,6 +884,61 @@ class TestPostgresIntegration:
         assert embedder.embed.await_args.kwargs["image"] == data
         [found] = await db.search_similar("1", vector)
         assert found.id == note.id
+
+    async def test_semantic_match_at_end_of_document_survives_shortlisting(self):
+        db = await self.start_database()
+        marker = "Retrieve the blue kayak at Pier 39."
+        source = ("Background. " * 9000)[: 100_000 - len(marker)] + marker
+        query = Embedding("test", [1.0, 0.0])
+        unrelated = Embedding("test", [0.0, 1.0])
+        inputs = []
+
+        async def embed(text, *, document):
+            assert document
+            inputs.append(text)
+            return query if marker in text else unrelated
+
+        note_id = await db.enqueue("1", NoteInput.from_document("notes.md", source))
+        assert await self.run_job(db, SimpleNamespace(embed=embed))
+        assert inputs[0] == "An English model summary."
+        assert all(len(part) <= 800 for part in inputs)
+        assert inputs[-1].endswith(marker)
+        assert await db.change_tag("1", note_id, "Boat trip", "add")
+        other = await db.enqueue("1", NoteInput.from_text("Travel"))
+        await db.finish_job(
+            await db.claim_job(),
+            ProcessedNote("Travel", "Travel", ["trip"]),
+            embedding=Embedding("test", [0.8, 0.6]),
+        )
+        first, second = await db.search_similar("1", query)
+        assert first.id == note_id and second.id == other
+        assert first.cosine_distance == pytest.approx(0)
+        assert marker in web.search_evidence(first)
+        assert await db.search_similar("1", query, tag="boat TRIP") == [first]
+        assert await db.search_similar("1", query, tag="trip") == [second]
+        assert not await db.search_similar("2", query)
+        assert not await db.search_similar("1", Embedding("test", [1.0]))
+        assert not await db.search_similar("1", Embedding("other", query.values))
+        assert await db.edit_note("1", note_id, "Replacement")
+        assert await db.search_similar("1", query) == [second]
+        async with connection(self.dsn) as conn:
+            assert not await conn.fetchval("SELECT count(*) FROM note_passages")
+
+    async def test_passage_failure_keeps_summary_and_no_partial_index(self):
+        db = await self.start_database()
+        note_id = await db.enqueue(
+            "1", NoteInput.from_text("Background " * 250 + "ending")
+        )
+        summary = Embedding("test", [0.0, 1.0])
+        query = Embedding("test", [1.0, 0.0])
+        embedder = SimpleNamespace(
+            embed=AsyncMock(side_effect=[summary, query, EmbeddingError("Offline")])
+        )
+        assert await self.run_job(db, embedder)
+        [found] = await db.search_similar("1", query)
+        assert found.cosine_distance == pytest.approx(1)
+        assert found.id == note_id and found.status == "ready"
+        assert (await db.list_notes("1", "ending"))[0].id == note_id
 
     async def test_semantic_search_ranks_compatible_embeddings_for_the_owner(self):
         db = await self.start_database()
@@ -1201,7 +1338,7 @@ class TestPostgresIntegration:
                 await conn.fetchval(
                     f"SELECT version_num FROM {self.schema_name}.alembic_version"
                 )
-                == "008_bookmark_title"
+                == "009_note_search"
             )
             assert (
                 await conn.fetchval(
@@ -1209,6 +1346,41 @@ class TestPostgresIntegration:
                 )
                 is None
             )
+
+    @pytest.mark.skipif(
+        not os.environ.get("PKA_TEST_LOCAL_EMBEDDINGS_URL"),
+        reason="requires the real EmbeddingGemma 2 service",
+    )
+    async def test_real_models_find_a_passage_omitted_from_the_summary(
+        self, monkeypatch
+    ):
+        db = await self.start_database()
+        monkeypatch.setenv(
+            "LOCAL_EMBEDDINGS_URL", os.environ["PKA_TEST_LOCAL_EMBEDDINGS_URL"]
+        )
+        start = "Tomatoes and potatoes need regular watering during summer. " * 25
+        ending = (
+            "The rescue helicopter carried the injured climber to the nearest hospital. "
+            * 6
+        )
+        self.summarizer.summarize.return_value = ("A guide to growing vegetables.", [])
+        async with open_embedder() as embedder:
+            await db.enqueue("1", NoteInput.from_document("journal.md", start + ending))
+            assert await self.run_job(db, embedder)
+            query = await embedder.embed("How was the mountaineer evacuated?")
+            [note] = await db.search_similar("1", query)
+            assert "helicopter" in web.search_evidence(note)
+        async with connection(self.dsn) as conn:
+            rows = await conn.fetch("""
+                SELECT public.vector_dims(embedding) AS dimensions,
+                       embedding <#> embedding AS neg_norm_squared FROM note_passages
+            """)
+        assert len(rows) > 1
+        assert all(
+            row["dimensions"] == 768
+            and row["neg_norm_squared"] == pytest.approx(-1, abs=1e-5)
+            for row in rows
+        )
 
     @pytest.mark.skipif(
         not all(

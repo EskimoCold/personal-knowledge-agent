@@ -1,3 +1,4 @@
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -8,6 +9,38 @@ from app.notes.audio import audio_format
 
 NoteKind = Literal["text", "url", "image", "audio"]
 MAX_DOCUMENT_CHARS = 100_000
+LINK = re.compile(r'\bhttps?://[^\s<>"“”«»`|\u200b\ufeff]*', re.IGNORECASE)
+
+
+def link_target(value: str) -> str | None:
+    """Keep the original message in the note, but fetch only its first link."""
+    match = LINK.search(value)
+    if not match:
+        return None
+    # Separate adjacent links while retaining URLs nested in query values or paths.
+    target = re.split(r"[^\w/=](?=https?://)", match.group(), maxsplit=1, flags=re.I)[0]
+    if re.match(r"https?://[^/?#]*@", target, re.I):
+        raise ValueError("Enter a valid HTTP or HTTPS URL without credentials.")
+    # Stop at closing prose or Markdown delimiters, keeping balanced URL paths and IPv6.
+    brackets = {"(": ")", "[": "]", "{": "}"}
+    stack = []
+    for index, char in enumerate(target):
+        if char in brackets:
+            stack.append(brackets[char])
+        elif char in ")]}" and (not stack or stack.pop() != char):
+            target = target[:index]
+            break
+    if target != value:
+        target = target.rstrip(".,!?;:…'’，。！？；：")
+    try:
+        url = urlsplit(target)
+        if url.port == 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Enter a valid HTTP or HTTPS URL.") from None
+    if not url.hostname or url.username is not None:
+        raise ValueError("Enter a valid HTTP or HTTPS URL without credentials.")
+    return target
 
 
 def _note_text(
@@ -53,21 +86,7 @@ class NoteInput:
     @classmethod
     def from_text(cls, value: str) -> "NoteInput":
         value = _note_text(value)
-
-        if value.lower().startswith(("https://", "http://")) and not any(
-            char.isspace() for char in value
-        ):
-            try:
-                url = urlsplit(value)
-                if url.port == 0:
-                    raise ValueError
-            except ValueError:
-                raise ValueError("Enter a valid HTTP or HTTPS URL.") from None
-            if not url.hostname or url.username is not None:
-                raise ValueError("Enter a valid HTTP or HTTPS URL without credentials.")
-            return cls("url", value)
-
-        return cls("text", value)
+        return cls("url" if link_target(value) else "text", value)
 
     @classmethod
     def from_document(cls, filename: str, text: str) -> "NoteInput":
@@ -108,6 +127,7 @@ class ProcessedNote:
     text: str
     summary: str | None
     tags: list[str]
+    passages: list[tuple[int, "Embedding"]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -126,6 +146,7 @@ class Note:
     custom_tags: list[str] = field(default_factory=list)
     document_name: str | None = None
     bookmark_title: str | None = None
+    match_start: int | None = None
 
 
 @dataclass(frozen=True)

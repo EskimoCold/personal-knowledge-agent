@@ -233,10 +233,19 @@ class TestSummarizer:
         assert "".join(pieces) == text
         assert all(len(c["prompt"]) + c["max_tokens"] <= 4096 for c in model.calls)
 
-    def test_reduce_overflow_is_an_explicit_error(self):
-        summarizer, model = self.make([{"summary": "x" * 200}] * 100)
+    def test_reduce_oversized_sections_before_final_summary(self):
+        summarizer, model = self.make()
+        source = "a" * 100_000
+        summary, tags = summarizer.summarize(source)
+        assert summary and tags == ["science"]
+        assert sum(e["event"] == "source_chunked" for e in self.events) > 1
+        assert model.calls[-1]["grammar"] == "final"
+        assert all(len(c["prompt"]) + c["max_tokens"] <= 4096 for c in model.calls)
+
+    def test_reduce_stops_if_sections_do_not_shrink(self):
+        summarizer, model = self.make([{"summary": "x" * 3500}] * 100)
         with pytest.raises(ProcessingError, match="combined|context"):
-            summarizer.summarize("a" * 100_000)
+            summarizer.summarize("a" * 6000)
         assert all(c["grammar"] == "map" for c in model.calls)
 
     def test_source_cannot_insert_chat_control_tokens(self):

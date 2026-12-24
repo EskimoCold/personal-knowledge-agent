@@ -223,17 +223,27 @@ class Summarizer:
         else:
             chunk_model = self.chunk_model or self
             logger.info("source_chunking_started")
-            parts = chunk_model._chunks(text)
-            logger.info("source_chunked", chunks=len(parts))
-            sections = []
-            for index, part in enumerate(parts, 1):
-                with structlog.contextvars.bound_contextvars(
-                    chunk=index, chunks=len(parts)
-                ):
-                    sections.append(chunk_model._generate(part, True)["summary"])
-            combined = "\n\n".join(
-                f"Section {i + 1}: {s}" for i, s in enumerate(sections)
-            )
+            combined = text
+            previous_count = None
+            while True:
+                parts = chunk_model._chunks(combined)
+                if previous_count is not None and len(parts) >= previous_count:
+                    raise ProcessingError(
+                        "The combined summary exceeds the model context."
+                    )
+                previous_count = len(parts)
+                logger.info("source_chunked", chunks=len(parts))
+                sections = []
+                for index, part in enumerate(parts, 1):
+                    with structlog.contextvars.bound_contextvars(
+                        chunk=index, chunks=len(parts)
+                    ):
+                        sections.append(chunk_model._generate(part, True)["summary"])
+                combined = "\n\n".join(
+                    f"Section {i + 1}: {s}" for i, s in enumerate(sections)
+                )
+                if self._fits(combined):
+                    break
             result = self._generate(
                 combined, short_note=article and short_note and fits
             )

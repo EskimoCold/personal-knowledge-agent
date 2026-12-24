@@ -44,6 +44,10 @@ def test_entry_limit_counts_skipped_and_repeats():
         parse_bookmarks(export(entry * 1001))
 
 
+def test_bookmark_href_must_be_a_standalone_url():
+    assert parse_bookmarks(export('<a href="read https://a.test">Bad</a>')) == ([], 1)
+
+
 @pytest.mark.parametrize("port", ["xyz", "70000", "0"])
 def test_invalid_port_is_skipped(port):
     assert parse_bookmarks(export(f'<DT><A HREF="https://a.test:{port}/">Old</A>')) == (

@@ -156,30 +156,33 @@ class Postgres:
         *,
         saved_from: datetime | None = None,
         saved_before: datetime | None = None,
+        tag: str = "",
+        limit: int = 50,
+        offset: int = 0,
     ) -> list[Note]:
-        rows = await self._pool.fetch(
-            """
+        sql = """
             SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
                    page_title, bookmark_title, saved_at, document_name
             FROM notes
             WHERE owner_id = $1
-              AND ($3::timestamptz IS NULL OR saved_at >= $3)
-              AND ($4::timestamptz IS NULL OR saved_at < $4)
-              AND ($2 = '' OR strpos(lower(array_to_string(custom_tags, ' ')), lower($2)) > 0 OR (
-                  (status = 'ready' OR kind = 'url' OR document_name IS NOT NULL OR text IS NOT NULL) AND strpos(
-                      lower(concat_ws(' ', value, page_title, bookmark_title, document_name,
-                                      text, summary, array_to_string(tags, ' '))),
-                      lower($2)
-                  ) > 0
-              ))
-            ORDER BY id DESC
-            LIMIT 50
-            """,
-            owner_id,
-            query.strip(),
-            saved_from,
-            saved_before,
-        )
+              AND ($2::timestamptz IS NULL OR saved_at >= $2)
+              AND ($3::timestamptz IS NULL OR saved_at < $3)
+              AND ($4 = '' OR search_tags @> ARRAY[lower($4)])
+        """
+        args = [owner_id, saved_from, saved_before, tag, limit, offset]
+        query = query.strip()
+        if query:
+            literal = query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            args.extend((query, f"%{literal}%"))
+            sql += """
+              AND (search_vector @@ plainto_tsquery('simple', $7)
+                   OR search_text LIKE lower($8) ESCAPE '!')
+              ORDER BY ts_rank_cd(search_vector, plainto_tsquery('simple', $7)) DESC,
+                       (search_text LIKE lower($8) ESCAPE '!') DESC, id DESC
+            """
+        else:
+            sql += " ORDER BY id DESC"
+        rows = await self._pool.fetch(sql + " LIMIT $5 OFFSET $6", *args)
         return [Note(**row) for row in rows]
 
     async def get_note(self, owner_id: str, note_id: int) -> Note | None:
@@ -224,6 +227,7 @@ class Postgres:
                 note_id,
                 value,
             )
+            await conn.execute("DELETE FROM note_passages WHERE note_id=$1", note_id)
             return True
 
     async def change_tag(
@@ -322,26 +326,39 @@ class Postgres:
                 result.tags,
             )
 
-        note_id = await self._pool.fetchval(
-            """
-            UPDATE notes
-            SET status = $1, text = COALESCE($2, text), summary = $3, tags = $4, error = $5,
-                embedding = $6::double precision[]::vector, embedding_model = $7,
-                claim_token = NULL, lease_until = NULL
-            WHERE id = $8 AND claim_token = $9
-            RETURNING id
-            """,
-            status,
-            text,
-            summary,
-            tags,
-            error,
-            embedding.values if embedding is not None else None,
-            embedding.model if embedding is not None else None,
-            job.id,
-            job.claim_token,
-        )
-        return note_id is not None
+        async with self._pool.acquire() as conn, conn.transaction():
+            note_id = await conn.fetchval(
+                """
+                UPDATE notes
+                SET status = $1, text = COALESCE($2, text), summary = $3, tags = $4, error = $5,
+                    embedding = $6::double precision[]::vector, embedding_model = $7,
+                    claim_token = NULL, lease_until = NULL
+                WHERE id = $8 AND claim_token = $9
+                RETURNING id
+                """,
+                status,
+                text,
+                summary,
+                tags,
+                error,
+                embedding.values if embedding is not None else None,
+                embedding.model if embedding is not None else None,
+                job.id,
+                job.claim_token,
+            )
+            if note_id is None:
+                return False
+            await conn.execute("DELETE FROM note_passages WHERE note_id=$1", note_id)
+            if result and result.passages:
+                await conn.executemany(
+                    """INSERT INTO note_passages (note_id, start_pos, embedding)
+                       VALUES ($1, $2, $3::double precision[]::vector)""",
+                    [
+                        (note_id, start, vector.values)
+                        for start, vector in result.passages
+                    ],
+                )
+            return True
 
     async def search_similar(
         self,
@@ -351,17 +368,29 @@ class Postgres:
         limit: int = 20,
         saved_from: datetime | None = None,
         saved_before: datetime | None = None,
+        tag: str = "",
     ) -> list[Note]:
         rows = await self._pool.fetch(
             """
             SELECT id, kind, value, status, text, summary, tags, custom_tags, error,
                    page_title, bookmark_title, saved_at, document_name,
-                   embedding <=> $4::double precision[]::vector AS cosine_distance
-            FROM notes
+                   best.start_pos AS match_start, best.cosine_distance
+            FROM notes n
+            CROSS JOIN LATERAL (
+                SELECT NULL::integer AS start_pos,
+                       n.embedding <=> $4::double precision[]::vector AS cosine_distance
+                UNION ALL
+                SELECT p.start_pos, p.embedding <=> $4::double precision[]::vector
+                FROM note_passages p
+                WHERE p.note_id = n.id AND public.vector_dims(p.embedding) = $3
+                ORDER BY cosine_distance, start_pos
+                LIMIT 1
+            ) best
             WHERE owner_id = $1 AND status = 'ready'
               AND embedding_model = $2 AND public.vector_dims(embedding) = $3
               AND ($6::timestamptz IS NULL OR saved_at >= $6)
               AND ($7::timestamptz IS NULL OR saved_at < $7)
+              AND ($8 = '' OR search_tags @> ARRAY[lower($8)])
             ORDER BY cosine_distance, id DESC
             LIMIT $5
             """,
@@ -372,6 +401,7 @@ class Postgres:
             limit,
             saved_from,
             saved_before,
+            tag,
         )
         return [Note(**row) for row in rows]
 

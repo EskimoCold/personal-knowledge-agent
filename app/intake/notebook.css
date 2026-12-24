@@ -105,6 +105,10 @@ button:disabled { opacity: .65; cursor: wait; }
 .search-row input { flex: 1; }
 .search-options { margin-top: .5rem; }
 .search-options select { margin-left: .25rem; padding: .375rem .5rem; font-size: 1rem; }
+.tag-filter { margin-block: .75rem; }
+.tag-filter input { margin-top: .25rem; font-weight: 400; }
+.pagination { display: flex; align-items: center; justify-content: center; gap: 1rem; margin-block: .75rem; }
+.pagination a { padding-block: .625rem; }
 .search h3 { margin-block: 1.25rem .375rem; }
 .search-answer {
   margin-top: 1rem;
