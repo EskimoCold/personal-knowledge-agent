@@ -72,7 +72,57 @@ class TestProcessor:
         assert result.tags == ["science"]
         self.summarizer.summarize.assert_called_once_with(text, article=True)
 
-    async def test_worker_persists_article_and_embeds_summary(self):
+    @pytest.mark.parametrize(
+        ("message", "target"),
+        [
+            (
+                "Read this https://a.test/p?q=1#here, then https://b.test",
+                "https://a.test/p?q=1#here",
+            ),
+            ("[Read](https://a.test/Name_(part)).", "https://a.test/Name_(part)"),
+            (
+                "Read [https://a.test/p](https://b.test/p?token=private)",
+                "https://a.test/p",
+            ),
+            ("Read https://a.test/p,https://b.test/private", "https://a.test/p"),
+            ("Read https://a.test/p，https://b.test/private", "https://a.test/p"),
+            (
+                "Read https://a.test/?next=https://b.test/",
+                "https://a.test/?next=https://b.test/",
+            ),
+            ("https://a.test/p|https://b.test/private", "https://a.test/p"),
+            ("Read https://a.test/p\u200bhttps://b.test/private", "https://a.test/p"),
+            ("Link (https://[2001:db8::1]/path).", "https://[2001:db8::1]/path"),
+            ("«HTTP://a.test/report»\nпосмотри", "HTTP://a.test/report"),
+            ("https://a.test/page for later", "https://a.test/page"),
+        ],
+    )
+    async def test_annotated_link_preserves_message_and_only_fetches_target(
+        self, message, target
+    ):
+        note = NoteInput.from_text(message)
+        assert note == NoteInput("url", message)
+        fetcher = SimpleNamespace(
+            fetch=AsyncMock(return_value=SimpleNamespace(text="Article", title=None))
+        )
+        result = await process(note, fetcher, self.summarizer)
+        fetcher.fetch.assert_awaited_once_with(target)
+        assert result.text == "Article"
+
+    @pytest.mark.parametrize(
+        "target",
+        [
+            "http://",
+            "https://user:pass@a.test",
+            "http://a.test:0",
+            "https://name)@a.test/path",
+        ],
+    )
+    def test_invalid_embedded_url_is_rejected(self, target):
+        with pytest.raises(ValueError):
+            NoteInput.from_text(f"Read {target} please")
+
+    async def test_worker_persists_article_and_embeds_summary_and_body(self):
         from app.notes.models import Embedding
         from app.processing.webpage.models import ExtractionResult
 
@@ -100,9 +150,9 @@ class TestProcessor:
         assert finish.kwargs["embedding"] == embedding
         self.summarizer.summarize.assert_called_once_with("Article body", article=True)
         fetcher.fetch.assert_awaited_once_with(job.value)
-        embedder.embed.assert_awaited_once_with(
-            "An English model summary.", document=True
-        )
+        embedder.embed.assert_any_await("An English model summary.", document=True)
+        embedder.embed.assert_awaited_with("Article body", document=True)
+        assert finish.args[1].passages == [(0, embedding)]
 
     async def test_extraction_failure_fails_job_and_later_note_still_runs(self):
         from app.processing.webpage.exceptions import PageError

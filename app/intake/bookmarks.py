@@ -1,6 +1,6 @@
 from html.parser import HTMLParser
 
-from app.notes.models import NoteInput, usable_title
+from app.notes.models import NoteInput, link_target, usable_title
 
 MAX_BOOKMARK_BYTES = 8 * 1024 * 1024
 MAX_BOOKMARK_ENTRIES = 1000
@@ -57,7 +57,7 @@ class BookmarkParser(HTMLParser):
             note = NoteInput.from_text(self.href)
         except ValueError:
             note = None
-        if note is None or note.kind != "url":
+        if note is None or link_target(note.value) != note.value:
             self.skipped += 1
         else:
             self.entries.append((note, usable_title("".join(self.name))))

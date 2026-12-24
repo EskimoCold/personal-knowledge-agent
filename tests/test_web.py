@@ -314,6 +314,7 @@ class TestWeb:
                 params={
                     "q": "garden",
                     "mode": "semantic",
+                    "tag": "Fruit & veg",
                     "from": "2026-12-15",
                     "tz": "Europe/Moscow",
                 },
@@ -324,7 +325,10 @@ class TestWeb:
             )
             assert client.get(unescape(link), auth=self.auth).status_code == 200
         assert self.db.list_notes.await_args.kwargs == {
-            "saved_from": datetime(2026, 12, 14, 21, tzinfo=UTC)
+            "limit": 51,
+            "offset": 0,
+            "tag": "Fruit & veg",
+            "saved_from": datetime(2026, 12, 14, 21, tzinfo=UTC),
         }
 
     def test_bookmark_upload_rejects_bad_file_before_storage(self):
@@ -383,7 +387,9 @@ class TestWeb:
 
         with TestClient(web.app) as client:
             response = client.get("/", params={"q": payload}, auth=self.auth)
-            self.db.list_notes.assert_awaited_once_with("101", payload)
+            self.db.list_notes.assert_awaited_once_with(
+                "101", payload, limit=51, offset=0
+            )
             assert response.status_code == 200
             assert payload not in response.text
             assert "&lt;script&gt;alert(1)&lt;/script&gt;" in response.text
@@ -628,7 +634,7 @@ class TestWeb:
         assert '<option value="semantic" selected>Meaning</option>' in response.text
         assert '<option value="20" selected>20</option>' in response.text
         self.embedder.embed.assert_not_awaited()
-        self.db.list_notes.assert_awaited_once_with("101", "")
+        self.db.list_notes.assert_awaited_once_with("101", "", limit=51, offset=0)
 
     def test_existing_search_url_without_a_mode_uses_keyword(self):
         self.embedder = SimpleNamespace(embed=AsyncMock())
@@ -639,7 +645,9 @@ class TestWeb:
         assert response.status_code == 200
         assert '<option value="keyword" selected>Keyword</option>' in response.text
         self.embedder.embed.assert_not_awaited()
-        self.db.list_notes.assert_awaited_once_with("101", "blue door")
+        self.db.list_notes.assert_awaited_once_with(
+            "101", "blue door", limit=51, offset=0
+        )
 
     def test_meaning_search_marks_only_the_first_ranked_result(self):
         self.embedder = SimpleNamespace(embed=AsyncMock(return_value=object()))
@@ -664,16 +672,22 @@ class TestWeb:
     def test_semantic_search_embeds_query_and_scopes_owner(self):
         embedding = object()
         self.embedder = SimpleNamespace(embed=AsyncMock(return_value=embedding))
+        tag = 'work & "private"'
 
         with TestClient(web.app) as client:
             response = client.get(
-                "/", params={"q": " сетевой экран ", "mode": "semantic"}, auth=self.auth
+                "/",
+                params={"q": " сетевой экран ", "mode": "semantic", "tag": tag},
+                auth=self.auth,
             )
             assert response.status_code == 200
             assert '<option value="semantic" selected>' in response.text
+            assert 'name="tag" value="work &amp; &quot;private&quot;"' in response.text
 
         self.embedder.embed.assert_awaited_once_with("сетевой экран")
-        self.db.search_similar.assert_awaited_once_with("101", embedding, limit=20)
+        self.db.search_similar.assert_awaited_once_with(
+            "101", embedding, limit=20, tag=tag
+        )
         self.db.list_notes.assert_not_awaited()
 
     def test_semantic_search_reranks_a_larger_pool_and_cites_owner_notes(self):
@@ -1012,7 +1026,9 @@ class TestWeb:
         assert response.status_code == 200
         self.embedder.embed.assert_not_awaited()
         self.search_client.search.assert_not_awaited()
-        self.db.list_notes.assert_awaited_once_with("101", "network")
+        self.db.list_notes.assert_awaited_once_with(
+            "101", "network", limit=51, offset=0
+        )
 
     @pytest.mark.parametrize("configured", (True, False))
     def test_unavailable_semantic_search_links_to_keyword_results(self, configured):
@@ -1041,7 +1057,7 @@ class TestWeb:
             assert response.status_code == 200
 
         self.db.search_similar.assert_not_awaited()
-        self.db.list_notes.assert_awaited_once_with("101", query)
+        self.db.list_notes.assert_awaited_once_with("101", query, limit=51, offset=0)
 
 
 def test_semantic_citation_preserves_displayed_title_and_zone():

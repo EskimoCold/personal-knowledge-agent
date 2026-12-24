@@ -2,18 +2,20 @@ import asyncio
 import os
 import time
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 
 import structlog
 import uvicorn
 
 from app.logging import configure_logging
-from app.notes.models import Job, NoteInput, ProcessedNote
+from app.notes.models import Embedding, Job, NoteInput, ProcessedNote
 from app.processing import transcription
 from app.processing.embeddings import Embedder, EmbeddingError, open_embedder
 from app.processing.exceptions import ProcessingError
 from app.processing.inference import LocalInference, NoteSummarizer, run_native
 from app.processing.photo_text import enrich_photo
 from app.processing.processor import extract_source, process
+from app.processing.search_config import MAX_SOURCE_CHARS
 from app.processing.search_service import create_search_app
 from app.processing.summarizer import open_models, summary_models
 from app.processing.webpage.fetcher import PageFetcher
@@ -22,6 +24,8 @@ from app.storage.postgres import Postgres, open_postgres
 logger = structlog.get_logger(__name__)
 PROCESSING_TIMEOUT_SECONDS = 150
 EMBEDDING_TIMEOUT_SECONDS = 30
+PASSAGE_TIMEOUT_SECONDS = 600
+PASSAGE_OVERLAP = 100
 LEASE_RENEWAL_SECONDS = 60
 
 
@@ -79,6 +83,25 @@ async def _renew_lease(db: Postgres, job: Job) -> None:
         logger.info("job_lease_renewed")
 
 
+async def embed_passages(
+    embedder: Embedder, text: str, summary: Embedding
+) -> list[tuple[int, Embedding]]:
+    """Each overlapping passage fits in one search candidate."""
+    passages = []
+    for start in range(0, len(text), MAX_SOURCE_CHARS - PASSAGE_OVERLAP):
+        source = text[start : start + MAX_SOURCE_CHARS]
+        if source.strip():
+            vector = await embedder.embed(source, document=True)
+            if vector.model != summary.model or len(vector.values) != len(
+                summary.values
+            ):
+                raise EmbeddingError("Incompatible passage vector.")
+            passages.append((start, vector))
+        if start + MAX_SOURCE_CHARS >= len(text):
+            break
+    return passages
+
+
 async def _process_job(db, job, embedder, fetcher, summarizer):
     result = None
     embedding = None
@@ -127,6 +150,16 @@ async def _process_job(db, job, embedder, fetcher, summarizer):
                         embedding = await embedder.embed(
                             result.summary or result.text, document=True
                         )
+                if (
+                    job.kind in ("text", "url")
+                    and result.summary
+                    and result.summary != result.text
+                ):
+                    async with asyncio.timeout(PASSAGE_TIMEOUT_SECONDS):
+                        passages = await embed_passages(
+                            embedder, result.text, embedding
+                        )
+                    result = replace(result, passages=passages)
                 logger.info("embedding_completed")
             except (EmbeddingError, TimeoutError):
                 logger.warning("embedding_failed")

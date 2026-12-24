@@ -117,9 +117,12 @@ async def require_owner(
 Owner = Annotated[str, Depends(require_owner)]
 NoteId = Annotated[int, Path(gt=0, le=2**63 - 1)]
 search_limit = TypeAdapter(Annotated[int, Field(ge=1, le=50)])
+PAGE_SIZE = 50
 
 
 def search_evidence(note: Note) -> str:
+    if note.match_start is not None and note.text:
+        return note.text[note.match_start : note.match_start + MAX_SOURCE_CHARS].strip()
     source = (note.text or "").strip()
     summary = (note.summary or "").strip()
     if note.kind != "url":
@@ -214,13 +217,16 @@ async def home(
     q: Annotated[str, Query(max_length=200)] = "",
     mode: Literal["keyword", "semantic"] | None = None,
     k: str = "20",
+    tag: Annotated[str, Query(max_length=200)] = "",
+    page: Annotated[int, Query(ge=1, le=(2**63 - 1) // PAGE_SIZE)] = 1,
     start: Annotated[str, Query(alias="from")] = "",
     through: str = "",
     tz: Annotated[str | None, Query(max_length=128)] = None,
 ) -> HTMLResponse:
-    if "\0" in q:
+    if "\0" in q or "\0" in tag:
         raise HTTPException(422, "Search terms cannot contain NUL bytes.")
 
+    tag = tag.strip()
     try:
         result_limit = search_limit.validate_python(k)
     except ValidationError:
@@ -232,7 +238,9 @@ async def home(
     date_error = None
     try:
         zone = notebook_zone(tz)
-        bounds = date_bounds(start, through, zone)
+        filters = dict(date_bounds(start, through, zone))
+        if tag:
+            filters["tag"] = tag
     except HTTPException as exc:
         date_error = exc.detail
     query = q.strip()
@@ -242,6 +250,7 @@ async def home(
     search_error = None
     explanation = None
     notes = []
+    has_next = False
     if not date_error and query and mode == "semantic":
         if embedder is None:
             search_error = "Semantic search is not configured."
@@ -258,7 +267,7 @@ async def home(
                     )
                     notes = await search_stage(
                         db.search_similar(
-                            owner_id, embedding, limit=pool_limit, **bounds
+                            owner_id, embedding, limit=pool_limit, **filters
                         ),
                         pending,
                     )
@@ -278,13 +287,24 @@ async def home(
                     search_error = "Semantic search is unavailable."
             notes = notes[:result_limit]
     elif not date_error:
-        notes = await db.list_notes(owner_id, query, **bounds)
+        notes = await db.list_notes(
+            owner_id,
+            query,
+            limit=PAGE_SIZE + 1,
+            offset=(page - 1) * PAGE_SIZE,
+            **filters,
+        )
+        has_next = len(notes) > PAGE_SIZE
+        notes = notes[:PAGE_SIZE]
 
     return render_home(
         notes,
         q,
         root_path=request.scope.get("root_path", ""),
         result_limit=result_limit,
+        tag=tag,
+        page_number=page,
+        has_next=has_next,
         start=start,
         through=through,
         zone=zone if tz is not None or start or through else None,

@@ -310,13 +310,16 @@ def render_home(
     search_error: str | None = None,
     explanation: SearchExplanation | None = None,
     answers_available: bool = False,
+    tag: str = "",
+    page_number: int = 1,
+    has_next: bool = False,
     start: str = "",
     through: str = "",
     zone: ZoneInfo | None = None,
     date_error: str | None = None,
 ) -> HTMLResponse:
     root = quote(root_path.rstrip("/"))
-    searching = bool(q.strip() or start or through)
+    searching = bool(q.strip() or tag or start or through)
     ranked = bool(q.strip()) and semantic_selected
     zone_query = "?" + urlencode({"tz": zone.key}) if zone else ""
     reranked = explanation is not None and explanation.reranked
@@ -363,18 +366,28 @@ def render_home(
     results = (
         f'<ul class="note-list">{"".join(rows)}</ul>' if rows else f"<p>{empty}</p>"
     )
+    params = {"q": q, "tag": tag, "from": start, "through": through}
+    if zone:
+        params["tz"] = zone.key
     if search_error:
-        params = {"q": q, "mode": "keyword"}
-        if start:
-            params["from"] = start
-        if through:
-            params["through"] = through
-        if zone:
-            params["tz"] = zone.key
-        keyword_query = escape(urlencode(params))
+        keyword_query = escape(urlencode({**params, "mode": "keyword"}))
         results = (
             f'<p class="search-error" role="alert">{escape(search_error)} '
             f'<a href="{root}/?{keyword_query}#find">Try keyword search</a></p>'
+        )
+    elif not ranked and (page_number > 1 or has_next):
+        params["mode"] = "semantic" if semantic_selected else "keyword"
+        params["k"] = str(result_limit)
+        links = []
+        if page_number > 1:
+            previous = escape(urlencode({**params, "page": page_number - 1}))
+            links.append(f'<a rel="prev" href="{root}/?{previous}#find">Previous</a>')
+        links.append(f'<span aria-current="page">Page {page_number}</span>')
+        if has_next:
+            following = escape(urlencode({**params, "page": page_number + 1}))
+            links.append(f'<a rel="next" href="{root}/?{following}#find">Next</a>')
+        results += (
+            f'<nav class="pagination" aria-label="Note pages">{"".join(links)}</nav>'
         )
     mode_control = ""
     if semantic_available:
@@ -443,6 +456,9 @@ def render_home(
         <input type="search" id="q" name="q" value="{escape(q)}" maxlength="200" placeholder="{query_hint}">
         <button type="submit">Search</button>
       </div>{mode_control}
+      <label class="tag-filter">Filter by tag
+        <input type="search" name="tag" value="{escape(tag)}" maxlength="200" placeholder="Generated or custom tag">
+      </label>
       <details {"open" if start or through or date_error else ""}><summary>Filter by save date</summary>
         {date_alert}
         <div class="search-options">
